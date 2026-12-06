@@ -122,11 +122,23 @@ public final class __CLASS__ extends NativeActivity {
     private View.OnApplyWindowInsetsListener chainedInsetsListener;
 
     private final ConcurrentLinkedQueue<String> imeQueue = new ConcurrentLinkedQueue<>();
-    private ArtCraftInputView inputView;
+    private volatile ArtCraftInputView inputView;
+    private boolean lastHardwareKeyboardActive = false;
+
+    private boolean isHardwareKeyboardActive() {
+        try {
+            Configuration cfg = getResources().getConfiguration();
+            return cfg.keyboard == Configuration.KEYBOARD_QWERTY
+                    && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     private void wakeNativeLoop() {
         try {
             com.artcraft.ime.ArtCraftIme.wake();
+            return;
         } catch (Throwable ignored) {}
         Runnable r = () -> {
             try {
@@ -148,6 +160,21 @@ public final class __CLASS__ extends NativeActivity {
         InputDevice device = event.getDevice();
         if (device == null || device.isVirtual()) return true;
         return (event.getSource() & InputDevice.SOURCE_KEYBOARD) != InputDevice.SOURCE_KEYBOARD;
+    }
+
+    private void enqueueImeDelta(int deleteCodePoints, String insertText) {
+        boolean queued = false;
+        for (int i = 0; i < deleteCodePoints; i++) {
+            imeQueue.add("\b");
+            queued = true;
+        }
+        if (insertText != null && !insertText.isEmpty()) {
+            imeQueue.add(insertText);
+            queued = true;
+        }
+        if (queued) {
+            wakeNativeLoop();
+        }
     }
 
     public void onImeCommit(String text) {
@@ -180,24 +207,46 @@ public final class __CLASS__ extends NativeActivity {
         imeShowWithFlags(true);
     }
 
+    public void imeResetComposing() {
+        if (inputView == null) {
+            return;
+        }
+        Runnable r = () -> {
+            try {
+                if (inputView != null && inputView.getVisibility() == View.VISIBLE && inputView.hasEditableContent()) {
+                    inputView.clearEditable();
+                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.restartInput(inputView);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            r.run();
+        } else {
+            runOnUiThread(r);
+        }
+    }
+
     private void imeShowWithFlags(boolean implicit) {
         imeShowImplicitFlag = implicit;
         runOnUiThread(() -> {
             try {
                 if (inputView != null) {
-                    inputView.setVisibility(View.VISIBLE);
-                    inputView.setFocusable(true);
-                    inputView.setFocusableInTouchMode(true);
                     boolean wasVisible = inputView.getVisibility() == View.VISIBLE && inputView.isFocused();
                     if (!wasVisible) {
+                        inputView.clearEditable();
                         inputView.setVisibility(View.VISIBLE);
                         inputView.setFocusable(true);
                         inputView.setFocusableInTouchMode(true);
                         inputView.requestFocus();
                     }
-                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                    if (imm != null) {
-                        imm.showSoftInput(inputView, implicit ? InputMethodManager.SHOW_IMPLICIT : 0);
+                    if (!implicit || !wasVisible) {
+                        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                        if (imm != null) {
+                            imm.showSoftInput(inputView, implicit ? InputMethodManager.SHOW_IMPLICIT : 0);
+                        }
                     }
                 }
             } catch (Throwable ignored) {}
@@ -253,6 +302,7 @@ public final class __CLASS__ extends NativeActivity {
                 inputView.setVisibility(View.GONE);
                 inputView.setFocusable(false);
                 inputView.setFocusableInTouchMode(false);
+                lastHardwareKeyboardActive = isHardwareKeyboardActive();
             }
         } catch (Throwable e) {
             Log.e(TAG, "Failed to install input view", e);
@@ -263,19 +313,40 @@ public final class __CLASS__ extends NativeActivity {
         @Override
         public SpannableStringBuilder replace(int start, int end, CharSequence tb, int tbstart, int tbend) {
             if (inputView != null && !inputView.suppressingWatcher) {
-                int deleteCount = end - start;
-                if (deleteCount > 0) {
-                    for (int i = 0; i < deleteCount; i++) {
-                        onImeDelete();
+                int safeStart = Math.max(0, Math.min(start, length()));
+                int safeEnd = Math.max(safeStart, Math.min(end, length()));
+                int oldLen = safeEnd - safeStart;
+                int safeTbStart = (tb != null) ? Math.max(0, Math.min(tbstart, tb.length())) : 0;
+                int safeTbEnd = (tb != null) ? Math.max(safeTbStart, Math.min(tbend, tb.length())) : 0;
+                int newLen = safeTbEnd - safeTbStart;
+
+                CharSequence oldSeq = oldLen > 0 ? subSequence(safeStart, safeEnd) : "";
+                CharSequence newSeq = (newLen > 0 && tb != null) ? tb.subSequence(safeTbStart, safeTbEnd) : "";
+
+                // Diff by Unicode code-point boundaries so extending a composing word ("hell" -> "hello")
+                // emits only the new suffix ("o") instead of N backspaces + the full word, and so
+                // supplementary-plane characters (emoji) delete as 1 code point instead of 2 UTF-16 units.
+                int prefix = 0;
+                while (prefix < oldLen && prefix < newLen) {
+                    int cpOld = Character.codePointAt(oldSeq, prefix);
+                    int cpNew = Character.codePointAt(newSeq, prefix);
+                    if (cpOld != cpNew) {
+                        break;
                     }
-                }
-                int insertCount = tbend - tbstart;
-                if (insertCount > 0 && tb != null) {
-                    String inserted = tb.subSequence(tbstart, tbend).toString();
-                    if (!inserted.isEmpty()) {
-                        onImeCommit(inserted);
+                    int step = Character.charCount(cpOld);
+                    if (prefix + step > oldLen || prefix + step > newLen) {
+                        break;
                     }
+                    prefix += step;
                 }
+
+                int deleteCodePoints = (prefix < oldLen)
+                        ? Character.codePointCount(oldSeq, prefix, oldLen)
+                        : 0;
+                String inserted = (prefix < newLen)
+                        ? newSeq.subSequence(prefix, newLen).toString()
+                        : "";
+                enqueueImeDelta(deleteCodePoints, inserted);
             }
             SpannableStringBuilder result = super.replace(start, end, tb, tbstart, tbend);
             if (inputView != null && !inputView.suppressingWatcher && length() > 2000) {
@@ -303,9 +374,14 @@ public final class __CLASS__ extends NativeActivity {
             setWillNotDraw(true);
         }
 
+        public boolean hasEditableContent() {
+            return editable.length() > 0 || BaseInputConnection.getComposingSpanStart(editable) >= 0;
+        }
+
         public void clearEditable() {
             suppressingWatcher = true;
             try {
+                BaseInputConnection.removeComposingSpans(editable);
                 editable.clear();
                 Selection.setSelection(editable, 0);
             } finally {
@@ -318,7 +394,8 @@ public final class __CLASS__ extends NativeActivity {
             suppressingWatcher = true;
             try {
                 int len = editable.length();
-                editable.delete(len - 1, len);
+                int count = Character.charCount(Character.codePointBefore(editable, len));
+                editable.delete(Math.max(0, len - count), len);
                 Selection.setSelection(editable, editable.length());
             } finally {
                 suppressingWatcher = false;
@@ -337,7 +414,13 @@ public final class __CLASS__ extends NativeActivity {
 
         @Override
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
-            outAttrs.inputType = InputType.TYPE_CLASS_TEXT;
+            int inputType = InputType.TYPE_CLASS_TEXT;
+            if (isHardwareKeyboardActive()) {
+                inputType |= InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            }
+            outAttrs.inputType = inputType;
+            outAttrs.initialSelStart = Selection.getSelectionStart(editable);
+            outAttrs.initialSelEnd = Selection.getSelectionEnd(editable);
             outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
             outAttrs.contentMimeTypes = new String[] {
                 "image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/*"
@@ -969,6 +1052,18 @@ public final class __CLASS__ extends NativeActivity {
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         refreshWindowInsets();
+        boolean hwKeyboard = (newConfig.keyboard == Configuration.KEYBOARD_QWERTY
+                && newConfig.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO);
+        if (hwKeyboard != lastHardwareKeyboardActive) {
+            lastHardwareKeyboardActive = hwKeyboard;
+            if (inputView != null && inputView.getVisibility() == View.VISIBLE) {
+                inputView.clearEditable();
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.restartInput(inputView);
+                }
+            }
+        }
         int uiMode = newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK;
         boolean isDark = (uiMode == Configuration.UI_MODE_NIGHT_YES);
         Log.i(TAG, "System theme changed: " + (isDark ? "dark" : "light"));

@@ -219,13 +219,15 @@ spec = SPECIAL.get(app, {})
 # its own Rust thread, not the Java UI thread that shows the system picker. Apps with a full custom
 # adapter (adapters/<app>/) take a different path and never reach here. The upstream app crates are
 # never modified.
-SYNC_SAF_IMPORTS = "use std::sync::atomic::{AtomicU64, Ordering};\nuse std::sync::Arc;"
+SYNC_SAF_IMPORTS = "use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};\nuse std::sync::Arc;"
 SYNC_SAF_STATE = '''
 pub type SafInbox = ();
 
 #[derive(Default)]
 pub struct SafState {
     next_id: AtomicU64,
+    #[allow(dead_code)]
+    pending_rfd: AtomicUsize,
     mirror: saf::SaveMirror,
 }
 
@@ -298,49 +300,56 @@ fn saf_poll(bridge: &saf::Bridge, state: &SafState, _inbox: &SafInbox) -> bool {
 '''
 RFD_SAF_POLL = '''
 fn saf_poll(bridge: &saf::Bridge, state: &SafState, _inbox: &SafInbox) -> bool {
-    for _ in 0..16 {
-        let raw = match bridge.poll() {
-            Ok(Some(raw)) => raw,
-            Ok(None) => break,
-            Err(error) => {
-                log::error!("Could not poll the Android file picker: {error}");
-                break;
+    if state.pending_rfd.load(Ordering::Acquire) > 0 {
+        for _ in 0..16 {
+            let raw = match bridge.poll() {
+                Ok(Some(raw)) => raw,
+                Ok(None) => break,
+                Err(error) => {
+                    log::error!("Could not poll the Android file picker: {error}");
+                    break;
+                }
+            };
+            let _ = state.pending_rfd.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+            let value: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(value) => value,
+                Err(error) => {
+                    log::error!("Ignoring a malformed Android picker result ({error}): {raw}");
+                    continue;
+                }
+            };
+            let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) else { continue };
+            let kind = value.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
+            let status = value.get("status").and_then(serde_json::Value::as_str).unwrap_or("error");
+            let paths: Option<Vec<std::path::PathBuf>> = if status == "ok" {
+                Some(saf::picker_paths(&value).into_iter().map(std::path::PathBuf::from).collect())
+            } else {
+                None
+            };
+            // The staged destination is written by the app itself; watch it so any writes are
+            // mirrored to the chosen SAF document.
+            if let Some(ref paths) = paths {
+                for path in paths {
+                    state.mirror.track(id, &path.to_string_lossy());
+                }
             }
-        };
-        let value: serde_json::Value = match serde_json::from_str(&raw) {
-            Ok(value) => value,
-            Err(error) => {
-                log::error!("Ignoring a malformed Android picker result ({error}): {raw}");
-                continue;
-            }
-        };
-        let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) else { continue };
-        let kind = value.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
-        let status = value.get("status").and_then(serde_json::Value::as_str).unwrap_or("error");
-        let paths: Option<Vec<std::path::PathBuf>> = if status == "ok" {
-            Some(saf::picker_paths(&value).into_iter().map(std::path::PathBuf::from).collect())
-        } else {
-            None
-        };
-        // The staged destination is written by the app itself; watch it so any writes are
-        // mirrored to the chosen SAF document.
-        if let Some(ref paths) = paths {
-            for path in paths {
-                state.mirror.track(id, &path.to_string_lossy());
-            }
+            rfd::artcraft_saf::deliver(id, paths);
         }
-        rfd::artcraft_saf::deliver(id, paths);
     }
     state.mirror.sync(bridge)
 }
 '''
 RFD_SAF_SETUP = '''
     let launcher_bridge = saf_bridge.clone_ref();
+    let launcher_state = std::sync::Arc::clone(&saf_state);
     rfd::artcraft_saf::install(std::sync::Arc::new(move |id, kind| {
-        match kind {
-            rfd::artcraft_saf::Kind::Open { multiple } => { launcher_bridge.request_open(id, multiple).ok(); }
-            rfd::artcraft_saf::Kind::Save(ref name) => { launcher_bridge.request_save(id, name).ok(); }
-            rfd::artcraft_saf::Kind::Folder => { launcher_bridge.request_folder(id).ok(); }
+        let started = match kind {
+            rfd::artcraft_saf::Kind::Open { multiple } => launcher_bridge.request_open(id, multiple).is_ok(),
+            rfd::artcraft_saf::Kind::Save(ref name) => launcher_bridge.request_save(id, name).is_ok(),
+            rfd::artcraft_saf::Kind::Folder => launcher_bridge.request_folder(id).is_ok(),
+        };
+        if started {
+            launcher_state.pending_rfd.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
     }));
     let blocking_bridge = saf_bridge.clone_ref();
@@ -418,13 +427,14 @@ fn saf_services(bridge: saf::Bridge, _state: Arc<SafState>, _inbox: SafInbox) ->
     },
     "deckcraft": {
         "activity": "DeckCraftActivity",
-        "imports": "mod audio;\nuse deckcraft_ui_egui::{InboxEvent, InboxFile};\nuse std::collections::HashMap;\nuse std::sync::atomic::{AtomicU64, Ordering};\nuse std::sync::{Arc, Mutex};",
+        "imports": "mod audio;\nuse deckcraft_ui_egui::{InboxEvent, InboxFile};\nuse std::collections::HashMap;\nuse std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};\nuse std::sync::{Arc, Mutex};",
         "state": '''
 pub type SafInbox = deckcraft_ui_egui::Inbox;
 
 #[derive(Default)]
 pub struct SafState {
     next_id: AtomicU64,
+    pending_opens: AtomicUsize,
     saves: Mutex<HashMap<u64, Vec<u8>>>,
     mirror: saf::SaveMirror,
 }
@@ -503,6 +513,7 @@ fn saf_services(bridge: saf::Bridge, state: Arc<SafState>, inbox: SafInbox) -> S
     let pick_open_bridge = bridge.clone_ref();
     let pick_save_bridge = bridge.clone_ref();
     let open_inbox = inbox.clone();
+    let open_state = Arc::clone(&state);
     let save_state = Arc::clone(&state);
     let pick_open_state = Arc::clone(&state);
     let pick_save_state = Arc::clone(&state);
@@ -519,6 +530,8 @@ fn saf_services(bridge: saf::Bridge, state: Arc<SafState>, inbox: SafInbox) -> S
             if let Err(error) = open_bridge.request_open(id, false) {
                 log::error!("Could not start the Android open picker: {error}");
                 open_inbox.lock().unwrap_or_else(|error| error.into_inner()).push(InboxEvent::Cancelled { id });
+            } else {
+                open_state.pending_opens.fetch_add(1, Ordering::AcqRel);
             }
         })),
         download: Some(Box::new(move |name: &str, bytes: &[u8]| {
@@ -541,74 +554,81 @@ fn saf_services(bridge: saf::Bridge, state: Arc<SafState>, inbox: SafInbox) -> S
 ''',
         "poll": '''
 fn saf_poll(bridge: &saf::Bridge, state: &SafState, inbox: &SafInbox) -> bool {
-    for _ in 0..16 {
-        let raw = match bridge.poll() {
-            Ok(Some(raw)) => raw,
-            Ok(None) => break,
-            Err(error) => {
-                log::error!("Could not poll the Android file picker: {error}");
-                break;
-            }
-        };
-        let value: serde_json::Value = match serde_json::from_str(&raw) {
-            Ok(value) => value,
-            Err(error) => {
-                log::error!("Ignoring a malformed Android picker result ({error}): {raw}");
-                continue;
-            }
-        };
-        let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) else { continue };
-        let kind = value.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
-        let status = value.get("status").and_then(serde_json::Value::as_str).unwrap_or("error");
-        match (kind, status) {
-            ("open", "ok") => {
-                let paths: Vec<String> = value
-                    .get("paths")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|entry| entry.as_str().map(str::to_owned))
-                    .collect();
-                for path in paths {
-                    match std::fs::read(&path) {
-                        Ok(bytes) => {
-                            let name = std::path::Path::new(&path)
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "imported-file".to_owned());
-                            inbox.lock().unwrap_or_else(|error| error.into_inner()).push(InboxEvent::File(InboxFile { id, name, bytes }));
-                        }
-                        Err(error) => log::error!("Could not read the picked file {path}: {error}"),
-                    }
+    let has_pending = state.pending_opens.load(Ordering::Acquire) > 0
+        || !state.saves.lock().unwrap_or_else(|error| error.into_inner()).is_empty();
+    if has_pending {
+        for _ in 0..16 {
+            let raw = match bridge.poll() {
+                Ok(Some(raw)) => raw,
+                Ok(None) => break,
+                Err(error) => {
+                    log::error!("Could not poll the Android file picker: {error}");
+                    break;
                 }
+            };
+            let value: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(value) => value,
+                Err(error) => {
+                    log::error!("Ignoring a malformed Android picker result ({error}): {raw}");
+                    continue;
+                }
+            };
+            let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) else { continue };
+            let kind = value.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
+            let status = value.get("status").and_then(serde_json::Value::as_str).unwrap_or("error");
+            if kind == "open" {
+                let _ = state.pending_opens.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
             }
-            ("open", "cancel") => {
-                inbox.lock().unwrap_or_else(|error| error.into_inner()).push(InboxEvent::Cancelled { id });
-            }
-            ("save", "ok") => {
-                let bytes = state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
-                if let Some(bytes) = bytes {
-                    match value.get("path").and_then(serde_json::Value::as_str) {
-                        Some(path) => {
-                            if let Err(error) = saf_write_and_commit(bridge, path, &bytes) {
-                                log::error!("Could not write the saved file: {error}");
+            match (kind, status) {
+                ("open", "ok") => {
+                    let paths: Vec<String> = value
+                        .get("paths")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|entry| entry.as_str().map(str::to_owned))
+                        .collect();
+                    for path in paths {
+                        match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                let name = std::path::Path::new(&path)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "imported-file".to_owned());
+                                inbox.lock().unwrap_or_else(|error| error.into_inner()).push(InboxEvent::File(InboxFile { id, name, bytes }));
                             }
+                            Err(error) => log::error!("Could not read the picked file {path}: {error}"),
                         }
-                        None => log::error!("Android save picker returned no destination path"),
                     }
                 }
-            }
-            ("save", "cancel") => {
-                state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
-            }
-            _ => {
-                if kind == "open" {
+                ("open", "cancel") => {
                     inbox.lock().unwrap_or_else(|error| error.into_inner()).push(InboxEvent::Cancelled { id });
                 }
-                if let Some(message) = value.get("message").and_then(serde_json::Value::as_str) {
-                    log::error!("Android file picker error: {message}");
+                ("save", "ok") => {
+                    let bytes = state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                    if let Some(bytes) = bytes {
+                        match value.get("path").and_then(serde_json::Value::as_str) {
+                            Some(path) => {
+                                if let Err(error) = saf_write_and_commit(bridge, path, &bytes) {
+                                    log::error!("Could not write the saved file: {error}");
+                                }
+                            }
+                            None => log::error!("Android save picker returned no destination path"),
+                        }
+                    }
                 }
-                state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                ("save", "cancel") => {
+                    state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                }
+                _ => {
+                    if kind == "open" {
+                        inbox.lock().unwrap_or_else(|error| error.into_inner()).push(InboxEvent::Cancelled { id });
+                    }
+                    if let Some(message) = value.get("message").and_then(serde_json::Value::as_str) {
+                        log::error!("Android file picker error: {message}");
+                    }
+                    state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                }
             }
         }
     }
@@ -801,77 +821,81 @@ fn saf_services(bridge: saf::Bridge, state: Arc<SafState>, inbox: SafInbox) -> S
 ''',
         "poll": '''
 fn saf_poll(bridge: &saf::Bridge, state: &SafState, _inbox: &SafInbox) -> bool {
-    for _ in 0..16 {
-        let raw = match bridge.poll() {
-            Ok(Some(raw)) => raw,
-            Ok(None) => break,
-            Err(error) => {
-                log::error!("Could not poll the Android file picker: {error}");
-                break;
-            }
-        };
-        let value: serde_json::Value = match serde_json::from_str(&raw) {
-            Ok(value) => value,
-            Err(error) => {
-                log::error!("Ignoring a malformed Android picker result ({error}): {raw}");
-                continue;
-            }
-        };
-        let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) else { continue };
-        let kind = value.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
-        let status = value.get("status").and_then(serde_json::Value::as_str).unwrap_or("error");
-        match (kind, status) {
-            ("open", "ok") => {
-                let target = state.opens.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
-                let paths: Vec<String> = value
-                    .get("paths")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|entry| entry.as_str().map(str::to_owned))
-                    .collect();
-                if let Some(target) = target {
-                    for path in paths {
-                        match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                let name = std::path::Path::new(&path)
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "imported-file".to_owned());
-                                target.lock().unwrap_or_else(|error| error.into_inner()).push((name, bytes));
+    let has_pending = !state.opens.lock().unwrap_or_else(|error| error.into_inner()).is_empty()
+        || !state.saves.lock().unwrap_or_else(|error| error.into_inner()).is_empty();
+    if has_pending {
+        for _ in 0..16 {
+            let raw = match bridge.poll() {
+                Ok(Some(raw)) => raw,
+                Ok(None) => break,
+                Err(error) => {
+                    log::error!("Could not poll the Android file picker: {error}");
+                    break;
+                }
+            };
+            let value: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(value) => value,
+                Err(error) => {
+                    log::error!("Ignoring a malformed Android picker result ({error}): {raw}");
+                    continue;
+                }
+            };
+            let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) else { continue };
+            let kind = value.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
+            let status = value.get("status").and_then(serde_json::Value::as_str).unwrap_or("error");
+            match (kind, status) {
+                ("open", "ok") => {
+                    let target = state.opens.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                    let paths: Vec<String> = value
+                        .get("paths")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|entry| entry.as_str().map(str::to_owned))
+                        .collect();
+                    if let Some(target) = target {
+                        for path in paths {
+                            match std::fs::read(&path) {
+                                Ok(bytes) => {
+                                    let name = std::path::Path::new(&path)
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "imported-file".to_owned());
+                                    target.lock().unwrap_or_else(|error| error.into_inner()).push((name, bytes));
+                                }
+                                Err(error) => log::error!("Could not read the picked file {path}: {error}"),
                             }
-                            Err(error) => log::error!("Could not read the picked file {path}: {error}"),
                         }
                     }
                 }
-            }
-            ("open", "cancel") => {
-                state.opens.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
-            }
-            ("save", "ok") => {
-                let bytes = state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
-                if let Some(bytes) = bytes {
-                    match value.get("path").and_then(serde_json::Value::as_str) {
-                        Some(path) => {
-                            if let Err(error) = saf_write_and_commit(bridge, path, &bytes) {
-                                log::error!("Could not write the saved file: {error}");
-                            }
-                        }
-                        None => log::error!("Android save picker returned no destination path"),
-                    }
-                }
-            }
-            ("save", "cancel") => {
-                state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
-            }
-            _ => {
-                if kind == "open" {
+                ("open", "cancel") => {
                     state.opens.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
                 }
-                if let Some(message) = value.get("message").and_then(serde_json::Value::as_str) {
-                    log::error!("Android file picker error: {message}");
+                ("save", "ok") => {
+                    let bytes = state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                    if let Some(bytes) = bytes {
+                        match value.get("path").and_then(serde_json::Value::as_str) {
+                            Some(path) => {
+                                if let Err(error) = saf_write_and_commit(bridge, path, &bytes) {
+                                    log::error!("Could not write the saved file: {error}");
+                                }
+                            }
+                            None => log::error!("Android save picker returned no destination path"),
+                        }
+                    }
                 }
-                state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                ("save", "cancel") => {
+                    state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                }
+                _ => {
+                    if kind == "open" {
+                        state.opens.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                    }
+                    if let Some(message) = value.get("message").and_then(serde_json::Value::as_str) {
+                        log::error!("Android file picker error: {message}");
+                    }
+                    state.saves.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                }
             }
         }
     }
@@ -883,7 +907,7 @@ fn saf_poll(bridge: &saf::Bridge, state: &SafState, _inbox: &SafInbox) -> bool {
     },
     "wordcraft": {
         "activity": "WordCraftActivity",
-        "imports": "use std::sync::atomic::{AtomicU64, Ordering};\nuse std::sync::Arc;",
+        "imports": "use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};\nuse std::sync::Arc;",
         "post_construct": """    load_wordcraft_user_fonts(&android_app);
 """,
         "setup": RFD_SAF_SETUP + "    let platform_services = saf_services(saf_bridge.clone_ref(), std::sync::Arc::clone(&saf_state), saf_inbox.clone());\n",
@@ -893,6 +917,8 @@ pub type SafInbox = ();
 #[derive(Default)]
 pub struct SafState {
     next_id: AtomicU64,
+    #[allow(dead_code)]
+    pending_rfd: AtomicUsize,
     mirror: saf::SaveMirror,
 }
 
@@ -2040,18 +2066,35 @@ fn persist_read(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
 }
 
 /// Write `bytes` to `dir/name` through a temporary file renamed over the old one, so a crash leaves
-/// the old file or the new one whole, never a truncated one.
+/// the old file or the new one whole, never a truncated one. Skips the disk write completely when
+/// the exact same bytes were already persisted in this session.
 #[allow(dead_code)]
 fn persist_write(dir: &std::path::Path, name: &str, bytes: &[u8]) {
+    static LAST_WRITTEN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<u8>>>,
+    > = std::sync::OnceLock::new();
+    let path = dir.join(name);
+    let cache = LAST_WRITTEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if guard.get(&path).is_some_and(|prev| prev.as_slice() == bytes) {
+            return;
+        }
+    }
     if let Err(error) = std::fs::create_dir_all(dir) {
         log::warn!("settings: {}: {error}", dir.display());
         return;
     }
-    let path = dir.join(name);
     let temporary = path.with_extension("tmp");
     let written = std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, &path));
-    if let Err(error) = written {
-        log::warn!("settings: {}: {error}", path.display());
+    match written {
+        Ok(()) => {
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(path, bytes.to_vec());
+            }
+        }
+        Err(error) => {
+            log::warn!("settings: {}: {error}", path.display());
+        }
     }
 }
 
@@ -2082,13 +2125,23 @@ fn device_scale_first_time(dir: &std::path::Path) -> bool {
 '''
 
 PERSIST_METHODS = r'''
-    /// Save settings, preferences and the recent-files list, at most every two seconds. Android
-    /// can kill a backgrounded app without a clean exit, so waiting for `on_exit` alone would lose
-    /// whatever changed since the last write.
+    /// Save settings, preferences and the recent-files list periodically, debounced while the user
+    /// is actively typing so synchronous document/settings disk writes never stutter keystrokes.
+    /// Android can kill a backgrounded app without a clean exit, so `persist_now` still flushes
+    /// immediately on focus loss and exit, and continuous typing still flushes every 15 seconds.
     fn persist_tick(&mut self) {
         let Some(dir) = self.persist.clone() else { return };
         let now = std::time::Instant::now();
-        if self.persist_last.is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(2)) {
+        let since_last = self.persist_last.map(|last| now.duration_since(last));
+        if since_last.is_some_and(|elapsed| elapsed < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        let typing_active = self
+            .persist_last_input
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(3));
+        if typing_active
+            && since_last.is_none_or(|elapsed| elapsed < std::time::Duration::from_secs(15))
+        {
             return;
         }
         self.persist_last = Some(now);
@@ -2104,7 +2157,17 @@ PERSIST_METHODS = r'''
     }
 '''
 
-PERSIST_HOOK = '''        if raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))) {
+PERSIST_HOOK = '''        if raw.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::Ime(_)
+            )
+        }) {
+            self.persist_last_input = Some(std::time::Instant::now());
+        }
+        if raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))) {
             self.persist_now();
         }
 '''
@@ -2209,7 +2272,7 @@ fn persist_save(inner: &mut {app_type}, dir: &std::path::Path) {{
 {_save}
 }}
 '''
-    persist_fields = "\n    persist: Option<std::path::PathBuf>,\n    persist_last: Option<std::time::Instant>,"
+    persist_fields = "\n    persist: Option<std::path::PathBuf>,\n    persist_last: Option<std::time::Instant>,\n    persist_last_input: Option<std::time::Instant>,"
     # Open a launch on the app's own homepage (see PERSIST_AFTER_LOAD); runs after `persist_load`.
     _after = PERSIST_AFTER_LOAD.get(app, "").replace("@UI@", ui_ident)
     _bootstrap = UI_SCALE_BOOTSTRAP.get(app)
@@ -2258,7 +2321,7 @@ fn persist_save(inner: &mut {app_type}, dir: &std::path::Path) {{
             "        "
         )
     persist_new_body = _bootstrap_body
-    persist_new_init = ", persist, persist_last: None"
+    persist_new_init = ", persist, persist_last: Some(std::time::Instant::now()), persist_last_input: None"
     persist_methods = PERSIST_METHODS
     persist_logic = "        self.persist_tick();\n"
     persist_hook = PERSIST_HOOK
@@ -3303,7 +3366,10 @@ fn install_cadcraft_io() {
                 break;
             }}
             match bridge.intent_pending() {{
-                Ok(pending) if pending > 0 => ctx.request_repaint(),
+                Ok(pending) if pending > 0 => {{
+                    INTENT_READY.store(true, std::sync::atomic::Ordering::Release);
+                    ctx.request_repaint();
+                }}
                 Ok(_) => {{}}
                 Err(error) => {{
                     log::info!("Launcher does not report incoming files: {{error}}");
@@ -3321,6 +3387,9 @@ fn install_cadcraft_io() {
             return;
         }}
         if self.intent_warmup < 0 {{
+            return;
+        }}
+        if !INTENT_READY.swap(false, std::sync::atomic::Ordering::AcqRel) {{
             return;
         }}
         for _ in 0..16 {{
@@ -3455,6 +3524,19 @@ fn install_cadcraft_io() {
         }));
 """
 
+    if app == "pdfcraft":
+        font_ui_line = (
+            "// PdfCraft manages its own on-demand font stack (`ui_fonts`).\n"
+            "        system_fonts::ensure_interact_cursor(ui.ctx());"
+        )
+    elif app == "wordcraft":
+        font_ui_line = (
+            "// WordCraft manages its own on-demand font stack (`ui_fonts`).\n"
+            "        system_fonts::ensure_interact_cursor(ui.ctx());"
+        )
+    else:
+        font_ui_line = "system_fonts::install_system_fonts(ui.ctx());"
+
     shell = f'''
 /// On-device input diagnostics (reported through `adb logcat`).
 ///
@@ -3513,6 +3595,10 @@ impl InputProbe {{
 /// watcher that kept asking it for files after that would call into a dead object. The flag is
 /// cleared when the shell is dropped, which happens before the native thread returns.
 static ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Set at startup, on focus gain, and by `watch_incoming` whenever `intentPending() > 0`, so
+/// `poll_incoming_files` does not make a per-frame JNI call during normal typing.
+#[allow(dead_code)]
+static INTENT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 {control_tx_def}struct AndroidShell {{
     inner: {app_type},
@@ -3564,6 +3650,9 @@ impl AndroidShell {{
             .any(|event| matches!(event, egui::Event::WindowFocused(true)));
         if !self.fullscreen_applied || refocused {{
             self.fullscreen_applied = true;
+            if refocused {{
+                INTENT_READY.store(true, std::sync::atomic::Ordering::Release);
+            }}
             apply_immersive_fullscreen(&self.app);
         }}
     }}
@@ -3651,7 +3740,7 @@ impl eframe::App for AndroidShell {{
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {{
         gpu_fallback::mark_ok();
-        {"// PdfCraft manages its own on-demand font stack (`ui_fonts`)." if app == "pdfcraft" else "system_fonts::install_system_fonts(ui.ctx());"}
+        {font_ui_line}
         {inner_ui}
 {show_file_dialogs_hook}        mobile_text_bar::show_text_bar(ui.ctx());
         if self.back_pending {{
