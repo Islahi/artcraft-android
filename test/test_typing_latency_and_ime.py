@@ -114,6 +114,18 @@ class TestTypingLatencyAndImeFixes(unittest.TestCase):
         self.assertIn("state.pending_rfd.load(Ordering::Acquire) > 0", gen)
         self.assertIn("state.pending_opens.load(Ordering::Acquire) > 0", gen)
 
+    def test_wordcraft_pinned_to_v0191_with_full_android_services(self):
+        catalog = (ROOT / "lib" / "catalog.sh").read_text(encoding="utf-8")
+        self.assertIn('wordcraft)\n            if [[ "$BUILD_SOURCE" == "stable" ]]; then\n                BUILD_SOURCE="v0.19.1"', catalog)
+
+        gen = (ROOT / "lib" / "launcher_generator.py").read_text(encoding="utf-8")
+        self.assertIn("fn saf_file_dialog(", gen)
+        self.assertIn("file_dialog: Some(Box::new(", gen)
+        self.assertIn("print_native: Some(Box::new(", gen)
+        self.assertIn("inner.services.clipboard_html = Some(", gen)
+        self.assertIn("@UI@::UiState::from_json(&bytes)", gen)
+        self.assertIn("self.inner.open_from_platform(path, None)", gen)
+
 
 if __name__ == "__main__":
     unittest.main()
