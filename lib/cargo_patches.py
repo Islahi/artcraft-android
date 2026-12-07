@@ -33,27 +33,32 @@ def patch_crates_io(
     entry = f'{crate_name} = {{ path = "{path_rel}" }}'
 
     header = "[patch.crates-io]"
-    if header in text:
-        parts = text.split(header, 1)
-        next_sec = re.search(r"\n\[", parts[1])
-        patch_sec = parts[1][: next_sec.start()] if next_sec else parts[1]
-        rest = parts[1][next_sec.start() :] if next_sec else ""
+    m_header = re.search(r"(?m)^\[patch\.crates-io\]\s*$", text)
+    if m_header:
+        before = text[: m_header.start()]
+        after_header = text[m_header.end() :]
+        next_sec = re.search(r"(?m)^\[", after_header)
+        patch_sec = after_header[: next_sec.start()] if next_sec else after_header
+        rest = after_header[next_sec.start() :] if next_sec else ""
         patch_sec = re.sub(
             rf"^\s*{re.escape(crate_name)}\s*=\s*\{{.*?\}}\s*(?:#.*)?\n?",
             "",
             patch_sec,
             flags=re.M,
         )
-        text = parts[0] + header + "\n" + entry + "\n" + patch_sec.lstrip("\n") + rest
+        text = before + header + "\n" + entry + "\n" + patch_sec.lstrip("\n") + rest
     else:
         text = text.rstrip() + "\n\n" + header + "\n" + entry + "\n"
 
     if git_url and git_url in text:
         git_header = f'[patch."{git_url}"]'
-        if git_header in text:
-            section = text.split(git_header)[1].split("\n[")[0]
+        m_git = re.search(rf'(?m)^{re.escape(git_header)}\s*$', text)
+        if m_git:
+            after_git = text[m_git.end() :]
+            next_git_sec = re.search(r"(?m)^\[", after_git)
+            section = after_git[: next_git_sec.start()] if next_git_sec else after_git
             if entry not in section:
-                text = text.replace(git_header, git_header + "\n" + entry, 1)
+                text = text[: m_git.end()] + "\n" + entry + after_git
         else:
             text = text.rstrip() + "\n\n" + git_header + "\n" + entry + "\n"
 
@@ -100,13 +105,15 @@ def patch_arboard(root_toml: Path, src_root: Path) -> None:
     )
 
     header = "[patch.crates-io]"
-    if header in s:
-        parts = s.split(header, 1)
-        next_sec = re.search(r"\n\[", parts[1])
-        patch_sec = parts[1][: next_sec.start()] if next_sec else parts[1]
-        rest = parts[1][next_sec.start() :] if next_sec else ""
+    m_header = re.search(r"(?m)^\[patch\.crates-io\]\s*$", s)
+    if m_header:
+        before = s[: m_header.start()]
+        after_header = s[m_header.end() :]
+        next_sec = re.search(r"(?m)^\[", after_header)
+        patch_sec = after_header[: next_sec.start()] if next_sec else after_header
+        rest = after_header[next_sec.start() :] if next_sec else ""
         patch_sec = re.sub(r"^\s*arboard\s*=\s*\{.*?\}\s*(?:#.*)?\n?", "", patch_sec, flags=re.M)
-        s = parts[0] + header + "\n" + entry_path + "\n" + patch_sec.lstrip("\n") + rest
+        s = before + header + "\n" + entry_path + "\n" + patch_sec.lstrip("\n") + rest
     else:
         s = s.rstrip() + "\n\n" + header + "\n" + entry_path + "\n"
 
@@ -476,6 +483,124 @@ pub(super) fn owns(_state: &mut State, _owner: &[u8]) -> Option<bool> {
                 (mod_rs.parent / "android.rs").write_text(android_stub)
                 mod_rs.write_text(text)
                 print(f"  -> patched craft-platform clipboard for Android in {mod_rs}")
+            except Exception:
+                pass
+
+        # Backport scrollable menu behavior for touchscreens:
+        # 1. Replace hover-only scroll strips on Menu with a standard vertical scrollbar.
+        for popup_rs in base.glob("craft-libs-*/**/menu/popup.rs"):
+            try:
+                popup_rs.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+                text = popup_rs.read_text()
+                if ".scroll(Scroll::vertical().strips())" in text:
+                    text = text.replace(".scroll(Scroll::vertical().strips())", ".scroll(Scroll::vertical())")
+                    popup_rs.write_text(text)
+                    print(f"  -> patched craft-ui-widgets menu scrollbar in {popup_rs}")
+            except Exception:
+                pass
+
+        # 2. Allow single-finger touch/pointer drag-to-scroll inside popup menus.
+        for scroll_rs in base.glob("craft-libs-*/**/contract/body/scroll.rs"):
+            try:
+                scroll_rs.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+                text = scroll_rs.read_text()
+                anchor = "        if let Some(range) = core.scroll_moved(SCROLL_Y) {\n            offset.y = range.start;\n        }\n"
+                marker = "props.surface == Some(SurfaceKind::Popup)"
+                if anchor in text and marker not in text:
+                    drag_patch = anchor + """        if props.surface == Some(SurfaceKind::Popup) {
+            if let Some(view_rect) = self.last.view.map(rect_of) {
+                let drag = ctx.input(|i| {
+                    if i.pointer.primary_down() {
+                        match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+                            (Some(origin), Some(pos)) => Some((origin, pos, i.pointer.delta())),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if let Some((origin, pos, delta)) = drag {
+                    if view_rect.contains(origin) && (pos.y - origin.y).abs() > 6.0 && delta.y != 0.0 {
+                        offset.y -= f64::from(delta.y);
+                    }
+                }
+            }
+        }
+"""
+                    scroll_rs.write_text(text.replace(anchor, drag_patch, 1))
+                    print(f"  -> patched craft-ui-contract popup drag-to-scroll in {scroll_rs}")
+            except Exception:
+                pass
+
+        # 3. Widen sidebar/panel divider hit target for touch resizing.
+        for targets_rs in base.glob("craft-libs-*/**/docking/targets.rs"):
+            try:
+                targets_rs.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+                text = targets_rs.read_text()
+                if "reach: size.hit.target," in text:
+                    text = text.replace("reach: size.hit.target,", "reach: size.hit.target.max(24.0),", 1)
+                    targets_rs.write_text(text)
+                    print(f"  -> patched craft-ui-panels divider reach in {targets_rs}")
+            except Exception:
+                pass
+
+        for divider_rs in base.glob("craft-libs-*/**/docking/divider.rs"):
+            try:
+                divider_rs.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+                text = divider_rs.read_text()
+                if "divider.bar = divider.bar.intersect(rect);" in text:
+                    text = text.replace(
+                        "divider.bar = divider.bar.intersect(rect);",
+                        "// keep full touch reach across column edge",
+                        1,
+                    )
+                    divider_rs.write_text(text)
+                    print(f"  -> patched craft-ui-panels column_edge bar in {divider_rs}")
+            except Exception:
+                pass
+
+        # 4. Trigger canvas context menu on touch long-press (cancelling any in-progress stroke).
+        for tool_host_rs in base.glob("craft-libs-*/**/canvas/tool_host.rs"):
+            try:
+                tool_host_rs.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+                text = tool_host_rs.read_text()
+                old_held = """            PressPhase::Down { start, .. } => {
+                self.state.spent = false;
+                self.begin(press_pointer(start, start.origin, start.time, press, self.kind));
+                self.every_move(start, press);
+            }
+            PressPhase::Held { start, .. } => {
+                self.every_move(start, press);
+            }"""
+                new_held = """            PressPhase::Down { start, .. } => {
+                if start.button == PointerButton::Primary && self.ctx.input(|i| i.any_touches()) {
+                    self.ctx.request_repaint_after(std::time::Duration::from_millis(520));
+                }
+                self.state.spent = false;
+                self.begin(press_pointer(start, start.origin, start.time, press, self.kind));
+                self.every_move(start, press);
+            }
+            PressPhase::Held { start, .. } => {
+                if !self.state.spent
+                    && start.button == PointerButton::Primary
+                    && self.time - start.time >= 0.5
+                    && self.ctx.input(|i| i.any_touches())
+                {
+                    self.cancel(CancelReason::HostChanged);
+                    self.state.spent = true;
+                    self.response.context = Some(ContextRequest {
+                        at: start.origin,
+                        mods: press.mods,
+                        momentary: self.momentary,
+                        source: ContextSource::Pointer,
+                    });
+                } else {
+                    self.every_move(start, press);
+                }
+            }"""
+                if old_held in text:
+                    tool_host_rs.write_text(text.replace(old_held, new_held, 1))
+                    print(f"  -> patched craft-ui-canvas touch long-press context menu in {tool_host_rs}")
             except Exception:
                 pass
 

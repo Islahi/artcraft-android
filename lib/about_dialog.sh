@@ -184,8 +184,10 @@ patched = False
 
 if app == "wordcraft":
     dispatch_rs = src / "crates" / "ui-egui" / "src" / "dialogs" / "dispatch.rs"
-    target = "_ => {\n            ui.label(egui::RichText::new(tl!(\"WordCraft\")).font(semibold(22.0)));"
-    replacement = f"""_ => {{
+    credits_rs = src / "crates" / "ui-egui" / "src" / "credits.rs"
+    if dispatch_rs.is_file():
+        target = "_ => {\n            ui.label(egui::RichText::new(tl!(\"WordCraft\")).font(semibold(22.0)));"
+        replacement = f"""_ => {{
             ui.add(egui::Label::new(egui::RichText::new("You are using an unofficial android port of {title}").font(semibold(18.0))).wrap());
             ui.add_space(4.0);
             ui.add(egui::Label::new("{DISCLAIMER_P1}").wrap());
@@ -197,12 +199,62 @@ if app == "wordcraft":
             ui.separator();
             ui.add_space(8.0);
             ui.label(egui::RichText::new(tl!("WordCraft")).font(semibold(22.0)));"""
-    patched = patch_file(dispatch_rs, target, replacement)
+        patched = patch_file(dispatch_rs, target, replacement)
 
-    chrome_rs = src / "crates" / "ui-egui" / "src" / "dialogs" / "chrome.rs"
-    fr_target = "pub fn show(app: &mut WordApp, ctx: &egui::Context) {\n    let Some(mut d) = app.dialog.take() else {"
-    fr_repl = 'pub fn show(app: &mut WordApp, ctx: &egui::Context) {\n    if app.dialog.is_none() && is_first_run("wordcraft") {\n        app.dialog = Some(Dialog::About { tab: 0 });\n    }\n    let Some(mut d) = app.dialog.take() else {'
-    inject_first_run(chrome_rs, fr_target, fr_repl)
+        chrome_rs = src / "crates" / "ui-egui" / "src" / "dialogs" / "chrome.rs"
+        fr_target = "pub fn show(app: &mut WordApp, ctx: &egui::Context) {\n    let Some(mut d) = app.dialog.take() else {"
+        fr_repl = 'pub fn show(app: &mut WordApp, ctx: &egui::Context) {\n    if app.dialog.is_none() && is_first_run("wordcraft") {\n        app.dialog = Some(Dialog::About { tab: 0 });\n    }\n    let Some(mut d) = app.dialog.take() else {'
+        inject_first_run(chrome_rs, fr_target, fr_repl)
+    elif credits_rs.is_file():
+        # WordCraft v0.20+ renders About through craft::ui::patterns::form_dialogs::HostedAbout
+        # populated from credits::about_text and credits::about_info_for.
+        c_content = credits_rs.read_text(encoding="utf-8")
+        c_changed = False
+        if MARKER not in c_content:
+            old_blurb = (
+                '                tl!("A free, open-source word processor written from scratch in Rust.\\nPart of the Crafting Apps from the ArtCraft team.")\n'
+                "                    .to_string(),"
+            )
+            new_blurb = (
+                f'                format!(\n'
+                f'                    "You are using an unofficial android port of {title}\\n\\n'
+                f'{DISCLAIMER_P1}\\n\\n'
+                f'{DISCLAIMER_P2}\\n\\n{{}}",\n'
+                f'                    tl!("A free, open-source word processor written from scratch in Rust.\\nPart of the Crafting Apps from the ArtCraft team."),\n'
+                f'                ),'
+            )
+            if old_blurb in c_content:
+                c_content = c_content.replace(old_blurb, new_blurb, 1)
+                c_changed = True
+            old_links = (
+                "    AboutInfo::new(name, blurb, version)\n"
+                "        .links([\n"
+                '            AboutLink::new(tl!("getartcraft.com/apps/wordcraft").to_string(), "https://getartcraft.com/apps/wordcraft"),'
+            )
+            new_links = (
+                "    AboutInfo::new(name, blurb, version)\n"
+                "        .links([\n"
+                f'            AboutLink::new("{DISCLAIMER_LINK_TEXT}".to_string(), "{DISCLAIMER_URL}"),\n'
+                '            AboutLink::new(tl!("getartcraft.com/apps/wordcraft").to_string(), "https://getartcraft.com/apps/wordcraft"),'
+            )
+            if old_links in c_content:
+                c_content = c_content.replace(old_links, new_links, 1)
+                c_changed = True
+            if c_changed:
+                credits_rs.write_text(c_content, encoding="utf-8")
+                print(f"  Applied unofficial disclaimer to {title} in {credits_rs.relative_to(src)}")
+                patched = True
+
+        frame_rs = src / "crates" / "ui-egui" / "src" / "app" / "frame.rs"
+        fr_target = "        updates_ui::run(self);\n        crate::dialogs::host::prepare(self);"
+        fr_repl = (
+            "        updates_ui::run(self);\n"
+            '        if self.dialog_host.is_empty() && is_first_run("wordcraft") {\n'
+            '            let _ = crate::dialogs::open(self, "about", &serde_json::json!({}));\n'
+            "        }\n"
+            "        crate::dialogs::host::prepare(self);"
+        )
+        inject_first_run(frame_rs, fr_target, fr_repl)
 
 elif app == "soundcraft":
     about_rs = src / "crates" / "ui-egui" / "src" / "panels" / "about.rs"

@@ -36,7 +36,7 @@ marker = android_dir / ".artcraft-android-builder-generated"
 # Bump this whenever the generated launcher template changes so stale wrappers (which live in the
 # source checkout and would otherwise be preserved forever) are regenerated automatically instead
 # of failing against a newer app API.
-GENERATOR_VERSION = "86"
+GENERATOR_VERSION = "87"
 
 # A complete adapter supplied by the user wins over auto-detection. This folder is maintained
 # inside the builder, while its contents are copied into this source checkout.
@@ -176,6 +176,7 @@ engine_pkg = pkg_name(engine_manifest)
 ui_pkg = pkg_name(ui_manifest)
 ui_root = (ui_src / "lib.rs").read_text(errors="replace")
 ui_text = "\n".join(p.read_text(errors="replace") for p in ui_src.rglob("*.rs"))
+wordcraft_v20 = app == "wordcraft" and bool(re.search(r"pub\s+fn\s+frame_input\b", ui_text))
 candidates = set()
 for p in ui_src.rglob("*.rs"):
     if p.name.endswith(".rs"):
@@ -1681,24 +1682,700 @@ fn saf_services(bridge: saf::Bridge, state: Arc<SafState>, _inbox: SafInbox) -> 
     },
 }
 
-# WordCraft's file-dialog answer type changed upstream: it used to be a single optional path
-# (`Result<Option<String>, String>`) and is now the list of picked paths, empty when the user
-# cancelled (`Result<Vec<String>, String>`), so that "Add Font…" can pick several files. The
-# picker's answer is written in whichever shape the checked-out source expects, so the launcher
-# keeps building against both.
-_answer_type = re.search(r"pub type FileDialogAnswer\s*=\s*Result<\s*(\w+)", ui_text)
-if _answer_type and _answer_type.group(1) == "Option":
-    SAF_RECIPES["wordcraft"]["state"] = (
-        SAF_RECIPES["wordcraft"]["state"]
-        .replace("PICKED_PATHS", "Ok(paths.into_iter().next())")
-        .replace("PICK_CANCELLED", "Ok(None)")
+if wordcraft_v20:
+    SAF_RECIPES["wordcraft"] = {
+        "activity": "WordCraftActivity",
+        "imports": (
+            "use std::collections::HashMap;\n"
+            "use std::path::{Path, PathBuf};\n"
+            "use std::sync::atomic::{AtomicU64, Ordering};\n"
+            "use std::sync::{Arc, Mutex};"
+        ),
+        "construct_expr": "wordcraft_android_build(cc, &android_app, &saf_bridge, &saf_state, dark_mode)",
+        "state": '''
+pub type SafInbox = ();
+
+#[derive(Default)]
+pub struct SafState {
+    next_id: AtomicU64,
+    mirror: saf::SaveMirror,
+    pending: Mutex<HashMap<u64, craft::host::PendingPick>>,
+    answers: Mutex<HashMap<u64, craft::host::Picked>>,
+    saves: Mutex<HashMap<u64, Vec<u8>>>,
+    last_folders: Mutex<HashMap<String, PathBuf>>,
+}
+
+static WORDCRAFT_SETTINGS: Mutex<Option<craft::settings::SharedSettings<wordcraft_ui_egui::prefs::Prefs>>> = Mutex::new(None);
+static WORDCRAFT_SPOOL: Mutex<Option<craft::print::spool::Spool>> = Mutex::new(None);
+static LAST_LOADED_FONT_STATE: Mutex<Option<Vec<(PathBuf, u64, u64)>>> = Mutex::new(None);
+
+pub fn load_wordcraft_user_fonts(app: &AndroidApp) {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+
+    // 1. Shared storage fonts folders
+    for shared in ["/storage/emulated/0/Fonts", "/sdcard/Fonts"] {
+        let p = PathBuf::from(shared);
+        if p.is_dir() && !candidate_dirs.contains(&p) {
+            candidate_dirs.push(p);
+        }
+    }
+
+    // 2. App-private external data fonts folder
+    if let Some(base) = app_data_dir(app) {
+        let p = base.join("fonts");
+        let _ = std::fs::create_dir_all(&p);
+        if !candidate_dirs.contains(&p) {
+            candidate_dirs.push(p);
+        }
+    }
+
+    // 3. Settings dir fonts folder (e.g. config/wordcraft/fonts)
+    let settings_font_dir = wordcraft_control_key::settings_dir().map(|d| d.join("fonts"));
+    if let Some(ref dir) = settings_font_dir {
+        let _ = std::fs::create_dir_all(dir);
+        if !candidate_dirs.contains(dir) {
+            candidate_dirs.push(dir.clone());
+        }
+    }
+
+    // Fingerprint candidate folders to avoid redundant reloads on refocus
+    let current_state: Vec<(PathBuf, u64, u64)> = candidate_dirs
+        .iter()
+        .map(|d| {
+            let entries = std::fs::read_dir(d).map(|rd| rd.flatten().count() as u64).unwrap_or(0);
+            let modified = std::fs::metadata(d)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|s| s.as_nanos() as u64)
+                .unwrap_or(0);
+            (d.clone(), entries, modified)
+        })
+        .collect();
+
+    {
+        let mut guard = LAST_LOADED_FONT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref() == Some(&current_state) {
+            return;
+        }
+        *guard = Some(current_state);
+    }
+
+    let db = wordcraft_fonts::FontDb::global();
+    for dir in &candidate_dirs {
+        if dir.is_dir() {
+            let (loaded, skipped) = db.load_user_fonts(dir);
+            if !loaded.is_empty() || !skipped.is_empty() {
+                log::info!("WordCraft user fonts: {} loaded, {} skipped from {}", loaded.len(), skipped.len(), dir.display());
+            }
+        }
+    }
+
+    // Direct user_font_dir to the persistent writable folder so font.add saves there
+    if let Some(ref dir) = settings_font_dir {
+        db.load_user_fonts(dir);
+    } else if let Some(base) = app_data_dir(app) {
+        db.load_user_fonts(&base.join("fonts"));
+    }
+
+    let _ = db.load_system_fonts();
+    wordcraft_engine::packs::use_font_store(true);
+}
+
+pub fn saf_new_state() -> Arc<SafState> {
+    wordcraft_engine::packs::use_font_store(true);
+    Arc::new(SafState::default())
+}
+
+fn saf_next_id(state: &SafState) -> u64 {
+    state.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+fn wordcraft_write_and_commit(bridge: &saf::Bridge, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+    let path_str = path.to_string_lossy();
+    match bridge.commit(&path_str)? {
+        status if status == "NONE" || status == "OK" => Ok(()),
+        status => Err(status),
+    }
+}
+
+/// Android SAF implementation of `craft::host::Files` for WordCraft v0.20+.
+/// Launches non-blocking Android SAF pickers so the event loop stays alive around Activity pauses,
+/// tracks staged paths in `SaveMirror` so path-based engine saves sync back to Android `content://`
+/// URIs, and makes zero JNI calls on idle typing frames.
+struct WordCraftAndroidFiles {
+    bridge: saf::Bridge,
+    state: Arc<SafState>,
+}
+
+impl WordCraftAndroidFiles {
+    fn new(bridge: saf::Bridge, state: Arc<SafState>) -> Self {
+        Self { bridge, state }
+    }
+
+    fn launch(&self, request: craft::host::PickRequest) -> u64 {
+        let id = saf_next_id(&self.state);
+        self.state
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, craft::host::PendingPick { request: request.clone(), sheet: false });
+        let result = match request.kind {
+            craft::host::PickKind::Open => self.bridge.request_open(id, false),
+            craft::host::PickKind::OpenMany => self.bridge.request_open(id, true),
+            craft::host::PickKind::Folder => self.bridge.request_folder(id),
+            craft::host::PickKind::Save => {
+                let name = request
+                    .file_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let ext = request.suggested_extension.as_deref().unwrap_or("docx");
+                        format!("Document.{ext}")
+                    });
+                self.bridge.request_save(id, &name)
+            }
+        };
+        if let Err(error) = result {
+            self.state.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            self.state.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                id,
+                craft::host::Picked::Unavailable(format!("Could not start Android file picker: {error}")),
+            );
+        }
+        id
+    }
+}
+
+impl craft::host::Files for WordCraftAndroidFiles {
+    fn pick(&self, request: craft::host::PickRequest) -> craft::host::PickId {
+        craft::host::PickId(self.launch(request))
+    }
+
+    fn take_answer(&self, id: craft::host::PickId) -> Option<craft::host::Picked> {
+        let answer = self.state.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0);
+        let bytes = self.state.saves.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0);
+        if let (Some(craft::host::Picked::Saved { path, .. }), Some(bytes)) = (&answer, bytes) {
+            if let Err(error) = wordcraft_write_and_commit(&self.bridge, path, &bytes) {
+                log::error!("Failed to write saved document {path:?}: {error}");
+                return Some(craft::host::Picked::Failed(error));
+            }
+        }
+        answer
+    }
+
+    fn forget(&self, id: craft::host::PickId) {
+        self.state.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0);
+        self.state.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0);
+        self.state.saves.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0);
+    }
+
+    fn pending_pick(&self) -> Option<craft::host::PendingPick> {
+        self.state.pending.lock().unwrap_or_else(|e| e.into_inner()).values().next().cloned()
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<u8>, craft::host::FileError> {
+        std::fs::read(path).map_err(craft::host::FileError::from)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8], _intent: craft::host::WriteIntent) -> Result<bool, craft::host::FileError> {
+        wordcraft_write_and_commit(&self.bridge, path, bytes)
+            .map(|()| false)
+            .map_err(craft::host::FileError::Other)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn last_folder(&self, purpose: &str) -> Option<PathBuf> {
+        self.state.last_folders.lock().unwrap_or_else(|e| e.into_inner()).get(purpose).cloned()
+    }
+
+    fn save(&self, request: craft::host::PickRequest, bytes: Vec<u8>) -> craft::host::PickId {
+        let id = self.launch(request);
+        self.state.saves.lock().unwrap_or_else(|e| e.into_inner()).insert(id, bytes);
+        craft::host::PickId(id)
+    }
+
+    fn can_pick(&self) -> bool {
+        true
+    }
+
+    fn browser_saves(&self) -> bool {
+        false
+    }
+}
+
+/// Android clipboard backend for `craft::platform::clipboard::Clipboard`.
+/// Reads and writes plain text and HTML via Android `ClipboardManager` over JNI so Ctrl+C/X/V,
+/// ribbon Copy/Cut/Paste, and rich-formatting paste work cleanly with Android apps.
+struct WordCraftAndroidClipboard {
+    app: AndroidApp,
+}
+
+impl WordCraftAndroidClipboard {
+    fn new(app: AndroidApp) -> Self {
+        Self { app }
+    }
+}
+
+impl craft::platform::clipboard::ClipboardBackend for WordCraftAndroidClipboard {
+    fn write(&mut self, flavors: &[craft::platform::clipboard::Flavor]) -> Result<usize, craft::platform::clipboard::ClipboardError> {
+        use craft::platform::clipboard::{ClipboardError, HTML, TEXT};
+        if flavors.is_empty() {
+            android_clipboard_set(&self.app, "");
+            return Ok(0);
+        }
+        let text_entry = flavors
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.mime == TEXT)
+            .and_then(|(i, f)| std::str::from_utf8(&f.data).ok().map(|s| (i, s)));
+        let html_entry = flavors
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.mime == HTML)
+            .and_then(|(i, f)| std::str::from_utf8(&f.data).ok().map(|s| (i, s)));
+        match (text_entry, html_entry) {
+            (Some((ti, text)), Some((_, html))) if !html.is_empty() => {
+                if !android_clipboard_set_html(&self.app, text, html) {
+                    android_clipboard_set(&self.app, text);
+                }
+                Ok(ti)
+            }
+            (None, Some((hi, html))) if !html.is_empty() => {
+                if android_clipboard_set_html(&self.app, html, html) {
+                    Ok(hi)
+                } else {
+                    Err(ClipboardError::Unavailable)
+                }
+            }
+            (Some((ti, text)), _) => {
+                android_clipboard_set(&self.app, text);
+                Ok(ti)
+            }
+            _ => Err(ClipboardError::NoFormat),
+        }
+    }
+
+    fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<craft::platform::clipboard::Flavor>, craft::platform::clipboard::ClipboardError> {
+        use craft::platform::clipboard::{ClipboardError, Flavor, HTML, TEXT};
+        for &mime in mimes {
+            if mime == HTML {
+                if let Some(html) = android_clipboard_get_html(&self.app) {
+                    if !html.is_empty() {
+                        if html.len() as u64 > limit {
+                            return Err(ClipboardError::TooLarge { limit });
+                        }
+                        return Ok(Some(Flavor::new(HTML, html.into_bytes())));
+                    }
+                }
+            } else if mime == TEXT {
+                let text = android_clipboard_get(&self.app);
+                if !text.is_empty() {
+                    if text.len() as u64 > limit {
+                        return Err(ClipboardError::TooLarge { limit });
+                    }
+                    return Ok(Some(Flavor::text(&text)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_image(&mut self, _limit: u64) -> Result<Option<craft::platform::clipboard::ClipboardImage>, craft::platform::clipboard::ClipboardError> {
+        Ok(None)
+    }
+
+    fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<PathBuf>>, craft::platform::clipboard::ClipboardError> {
+        Ok(None)
+    }
+
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        use craft::platform::clipboard::{HTML, TEXT};
+        for &mime in mimes {
+            if mime == HTML && android_clipboard_get_html(&self.app).is_some_and(|h| !h.is_empty()) {
+                return true;
+            }
+            if mime == TEXT && !android_clipboard_get(&self.app).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn formats(&mut self) -> Vec<String> {
+        use craft::platform::clipboard::{HTML, TEXT};
+        let mut out = Vec::new();
+        if android_clipboard_get_html(&self.app).is_some_and(|h| !h.is_empty()) {
+            out.push(HTML.to_owned());
+        }
+        if !android_clipboard_get(&self.app).is_empty() {
+            out.push(TEXT.to_owned());
+        }
+        out
+    }
+}
+
+/// Android print backend for `craft::print::spool::Spool`.
+/// Android lets the user choose the printer inside the native system print sheet, so
+/// `chooses_printer()` returns `false` and File › Print enables the Print button immediately.
+struct WordCraftPrintBackend {
+    bridge: saf::Bridge,
+}
+
+impl WordCraftPrintBackend {
+    fn new(bridge: saf::Bridge) -> Self {
+        Self { bridge }
+    }
+}
+
+impl craft::print::spool::SpoolBackend for WordCraftPrintBackend {
+    fn printers(&self) -> Option<Vec<craft::print::Printer>> {
+        None
+    }
+
+    fn chooses_printer(&self) -> bool {
+        false
+    }
+
+    fn prepare(&self, pdf: Vec<u8>, job: craft::print::Job) -> craft::print::spool::Pending {
+        let bridge = self.bridge.clone_ref();
+        let title = if job.title.trim().is_empty() {
+            "WordCraft".to_owned()
+        } else {
+            job.title.clone()
+        };
+        let duplex_str = match job.duplex {
+            Some(craft::print::Duplex::LongEdge) => "long_edge",
+            Some(craft::print::Duplex::ShortEdge) => "short_edge",
+            Some(craft::print::Duplex::Off) => "off",
+            None => "default",
+        };
+        let options = serde_json::json!({
+            "duplex": duplex_str,
+            "grayscale": job.grayscale,
+            "copies": job.copies,
+        })
+        .to_string();
+        craft::print::spool::Pending {
+            cancel: Box::new(|| false),
+            run: Box::new(move || {
+                bridge
+                    .print_document_with_options(&title, &pdf, &options)
+                    .map_err(craft::print::Error::Spool)
+                    .and_then(|answer| {
+                        if answer == "OK" {
+                            Ok(String::new())
+                        } else {
+                            Err(craft::print::Error::Spool(answer))
+                        }
+                    })
+            }),
+            waits_after_cancel: false,
+        }
+    }
+}
+
+fn open_wordcraft_settings(
+    app: &AndroidApp,
+) -> (
+    craft::settings::SharedSettings<wordcraft_ui_egui::prefs::Prefs>,
+    craft::settings::LoadReport,
+) {
+    use craft::settings::{LegacyFile, Location, OpenOptions, SettingsStore, SharedSettings};
+    let dir = wordcraft_control_key::settings_dir().or_else(|| persist_dir(app));
+    let mut options = match &dir {
+        Some(dir) => OpenOptions::new(Location::Dir(dir.clone())),
+        None => OpenOptions::new(Location::Memory),
+    };
+    let mut legacy_paths = Vec::new();
+    if let Some(dir) = &dir {
+        legacy_paths.push(dir.join("ui.json"));
+    }
+    if let Some(pdir) = persist_dir(app) {
+        let legacy = pdir.join("ui.json");
+        if !legacy_paths.contains(&legacy) {
+            legacy_paths.push(legacy);
+        }
+    }
+    if !legacy_paths.is_empty() {
+        options = options.legacy(vec![LegacyFile {
+            paths: legacy_paths,
+            parse: wordcraft_ui_egui::prefs::legacy_ui_json_slots,
+        }]);
+    }
+    let (store, report) = SettingsStore::<wordcraft_ui_egui::prefs::Prefs>::open_with(options);
+    if report.has_problems() {
+        log::warn!("WordCraft preferences: {report:?}");
+    }
+    (SharedSettings::new(store), report)
+}
+
+fn load_wordcraft_user_dictionary(
+    session: &mut wordcraft_engine::Session,
+    settings: &craft::settings::SharedSettings<wordcraft_ui_egui::prefs::Prefs>,
+) {
+    let Some(default_path) = wordcraft_control_key::settings_dir().map(|b| b.join(wordcraft_engine::Session::USER_DICT_FILE)) else {
+        return;
+    };
+    session.default_user_dict_path = Some(default_path.clone());
+    let custom = settings.lock().get().editing.custom_dictionary.as_ref().map(PathBuf::from);
+    let mut words = Vec::new();
+    let mut loaded = false;
+    if let Some(p) = &custom {
+        if p.is_file() {
+            match wordcraft_engine::custom_dict::load_custom_dictionary_replacing(p) {
+                Ok(w) => {
+                    words = w;
+                    session.user_dict_path = Some(p.clone());
+                    loaded = true;
+                }
+                Err(e) => log::warn!("custom dictionary: failed to load '{}': {e}", p.display()),
+            }
+        }
+    }
+    if !loaded {
+        if default_path.is_file() {
+            if custom.is_some() {
+                match wordcraft_engine::custom_dict::load_custom_dictionary_replacing(&default_path) {
+                    Ok(w) => words = w,
+                    Err(e) => log::warn!("default dictionary: failed to load '{}': {e}", default_path.display()),
+                }
+            } else {
+                words = wordcraft_proof::load_user_dictionary(&default_path);
+                session.user_dict_path = Some(default_path);
+            }
+        } else if custom.is_none() {
+            session.user_dict_path = Some(default_path);
+        }
+    }
+    settings.lock().update(|prefs| {
+        for word in words {
+            if !prefs.dictionary.contains(&word) {
+                prefs.dictionary.push(word);
+            }
+        }
+    });
+}
+''',
+        "services": '''
+fn wordcraft_android_build(
+    cc: &eframe::CreationContext<'_>,
+    android_app: &AndroidApp,
+    saf_bridge: &saf::Bridge,
+    saf_state: &Arc<SafState>,
+    dark_mode: bool,
+) -> WordApp {
+    load_wordcraft_user_fonts(android_app);
+    let (settings, report) = open_wordcraft_settings(android_app);
+    *WORDCRAFT_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings.clone());
+
+    let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
+    let system = craft::ui::runtime::env::SystemReader::unwatched();
+    system.report_theme(if dark_mode {
+        craft::platform::appearance::Theme::Dark
+    } else {
+        craft::platform::appearance::Theme::Light
+    });
+    let spec = craft::ui::InstallSpec::new(
+        craft::host::target::ShellInfo::current(),
+        Arc::new(craft::window::system::NoWindows),
     )
+    .app_id(wordcraft_ui_egui::os_window::app_id())
+    .frame(craft::window::policy::Decision {
+        frame: craft::ui::shell::Frame::Native,
+        overridden: None,
+        desktop: craft::window::policy::Desktop {
+            kind: craft::window::policy::DesktopKind::Other,
+            ssd: None,
+            gtk_theme: None,
+            icon_theme: None,
+        },
+    })
+    .system(system)
+    .clipboard(craft::platform::clipboard::Clipboard::new(WordCraftAndroidClipboard::new(android_app.clone())));
+    if let Err(e) = craft::ui::shell::embed::install(&cc.egui_ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)) {
+        log::error!("WordCraft runtime install failed: {e}");
+    }
+
+    let host = Arc::new(
+        craft::host::Host::builder(wordcraft_ui_egui::APP)
+            .i18n(wordcraft_ui_egui::i18n::catalogs())
+            .files(Arc::new(WordCraftAndroidFiles::new(saf_bridge.clone_ref(), Arc::clone(saf_state))))
+            .settings(Arc::new(settings.clone()))
+            .lang(lang.craft_lang())
+            .build(),
+    );
+    let spool = craft::print::spool::Spool::with_backend(
+        host.jobs_shared().clone(),
+        Arc::new(WordCraftPrintBackend::new(saf_bridge.clone_ref())),
+    );
+    *WORDCRAFT_SPOOL.lock().unwrap_or_else(|e| e.into_inner()) = Some(spool.clone());
+
+    let region = wordcraft_engine::Region::default();
+    let doc = wordcraft_engine::blank_document(&region);
+    let mut session = Session::new(doc);
+    session.system_region = region;
+    load_wordcraft_user_dictionary(&mut session, &settings);
+
+    let services = wordcraft_ui_egui::Services {
+        print: Some(spool),
+        templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
+        ..wordcraft_ui_egui::Services::default()
+    };
+    let mut inner = WordApp::new(session, services).with_host(host).with_settings(settings);
+    inner.settings_loaded(&cc.egui_ctx, &report);
+
+    if let Some(state) = &cc.wgpu_render_state {
+        let info = state.adapter.get_info();
+        let software = info.device_type == eframe::wgpu::DeviceType::Cpu;
+        if software {
+            log::warn!("graphics: drawing in software on {} ({:?})", info.name, info.backend);
+        }
+        inner.set_software_drawing(software);
+    }
+    if inner.session.prefs.region.is_some() {
+        let doc = inner.session.blank_document();
+        inner.replace_startup_document(doc);
+    }
+    inner.tell_about_font_downloads();
+    if let Some(dir) = wordcraft_control_key::settings_dir() {
+        let ctx_rec = cc.egui_ctx.clone();
+        if let Err(e) = inner.session.enable_recovery(
+            dir.join("recovery"),
+            Arc::new(move || ctx_rec.request_repaint()),
+        ) {
+            log::warn!("local recovery unavailable: {e}");
+        }
+    }
+    inner
+}
+''',
+        "poll": '''
+fn saf_poll(bridge: &saf::Bridge, state: &SafState, _inbox: &SafInbox) -> bool {
+    let has_pending = !state.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let mut answered_any = false;
+    if has_pending {
+        for _ in 0..8 {
+            let raw = match bridge.poll() {
+                Ok(Some(raw)) => raw,
+                Ok(None) => break,
+                Err(error) => {
+                    log::error!("Android file picker polling failed: {error}");
+                    break;
+                }
+            };
+            let value: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(value) => value,
+                Err(error) => {
+                    log::error!("Invalid Android picker result: {error}: {raw}");
+                    continue;
+                }
+            };
+            let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) else {
+                log::error!("Android picker result has no request id: {raw}");
+                continue;
+            };
+            let removed = state.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            let Some(pending) = removed else {
+                log::warn!("Ignoring stale Android picker reply {id}");
+                continue;
+            };
+            let status = value.get("status").and_then(serde_json::Value::as_str).unwrap_or("error");
+            let kind = value.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
+            let answer = match status {
+                "cancel" => craft::host::Picked::Cancelled,
+                "ok" if kind == "open" => {
+                    let paths = saf::picker_paths(&value);
+                    if paths.is_empty() {
+                        craft::host::Picked::Cancelled
+                    } else {
+                        for path in &paths {
+                            state.mirror.track(id, path);
+                        }
+                        if let Some(parent) = Path::new(&paths[0]).parent().filter(|p| !p.as_os_str().is_empty()) {
+                            state
+                                .last_folders
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(pending.request.purpose.clone(), parent.to_path_buf());
+                        }
+                        craft::host::Picked::Paths(paths.into_iter().map(PathBuf::from).collect())
+                    }
+                }
+                "ok" if kind == "save" => match saf::picker_paths(&value).into_iter().next() {
+                    Some(path) => {
+                        state.mirror.track(id, &path);
+                        if let Some(parent) = Path::new(&path).parent().filter(|p| !p.as_os_str().is_empty()) {
+                            state
+                                .last_folders
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(pending.request.purpose.clone(), parent.to_path_buf());
+                        }
+                        craft::host::Picked::Saved {
+                            path: PathBuf::from(path),
+                            file_type: None,
+                        }
+                    }
+                    None => craft::host::Picked::Cancelled,
+                },
+                "ok" if kind == "folder" => match saf::picker_paths(&value).into_iter().next() {
+                    Some(path) => {
+                        let pb = PathBuf::from(path);
+                        state
+                            .last_folders
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(pending.request.purpose.clone(), pb.clone());
+                        craft::host::Picked::Paths(vec![pb])
+                    }
+                    None => craft::host::Picked::Cancelled,
+                },
+                _ => craft::host::Picked::Unavailable(
+                    value
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Android file operation failed")
+                        .to_owned(),
+                ),
+            };
+            state.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, answer);
+            answered_any = true;
+        }
+    }
+    let still_pending = !state.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let mirror_waiting = state.mirror.sync(bridge);
+    still_pending || answered_any || mirror_waiting
+}
+''',
+    }
 else:
-    SAF_RECIPES["wordcraft"]["state"] = (
-        SAF_RECIPES["wordcraft"]["state"]
-        .replace("PICKED_PATHS", "Ok(paths)")
-        .replace("PICK_CANCELLED", "Ok(Vec::new())")
-    )
+    # WordCraft's file-dialog answer type changed upstream: it used to be a single optional path
+    # (`Result<Option<String>, String>`) and is now the list of picked paths, empty when the user
+    # cancelled (`Result<Vec<String>, String>`), so that "Add Font…" can pick several files. The
+    # picker's answer is written in whichever shape the checked-out source expects, so the launcher
+    # keeps building against both.
+    _answer_type = re.search(r"pub type FileDialogAnswer\s*=\s*Result<\s*(\w+)", ui_text)
+    if _answer_type and _answer_type.group(1) == "Option":
+        SAF_RECIPES["wordcraft"]["state"] = (
+            SAF_RECIPES["wordcraft"]["state"]
+            .replace("PICKED_PATHS", "Ok(paths.into_iter().next())")
+            .replace("PICK_CANCELLED", "Ok(None)")
+        )
+    else:
+        SAF_RECIPES["wordcraft"]["state"] = (
+            SAF_RECIPES["wordcraft"]["state"]
+            .replace("PICKED_PATHS", "Ok(paths)")
+            .replace("PICK_CANCELLED", "Ok(Vec::new())")
+        )
 
 # How the launcher opens a document the system handed it (an ACTION_VIEW/ACTION_SEND intent it is
 # registered for), once per staged file. Each entry is the body of the shell's `open_incoming`, so it
@@ -2387,6 +3064,22 @@ STAGED_SWEEP_METHODS = r'''
 '''
 
 _persist = PERSIST_RECIPES.get(app)
+if wordcraft_v20:
+    _persist = {
+        "load": '''let _ = (inner, dir);''',
+        "save": '''let _ = dir;
+    if let Some(settings) = WORDCRAFT_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let current = inner.prefs();
+        let mut store = settings.lock();
+        store.set(current);
+        if let Err(error) = store.flush() {
+            log::warn!("saving settings: {error}");
+        }
+    }
+    if inner.autosaves() && inner.session.dirty {
+        let _ = inner.run("file.save", serde_json::json!({}));
+    }''',
+    }
 if _persist:
     _load = _persist["load"].replace("@UI@", ui_ident).replace("@ENGINE@", engine_ident)
     _save = _persist["save"].replace("@UI@", ui_ident).replace("@ENGINE@", engine_ident)
@@ -2479,7 +3172,26 @@ fn persist_save(inner: &mut {app_type}, dir: &std::path::Path) {{
     if app == "pdfcraft":
         eframe_has_glow = True
 
-    persist_on_exit = PERSIST_ON_EXIT_GLOW if eframe_has_glow else PERSIST_ON_EXIT
+    if wordcraft_v20:
+        persist_on_exit = (
+            "\n    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {\n"
+            "        if let Some(spool) = WORDCRAFT_SPOOL.lock().unwrap_or_else(|e| e.into_inner()).clone() {\n"
+            "            spool.shutdown();\n"
+            "        }\n"
+            "        self.inner.session.finish_recovery();\n"
+            "        self.persist_now();\n"
+            "    }\n"
+            if eframe_has_glow
+            else "\n    fn on_exit(&mut self) {\n"
+            "        if let Some(spool) = WORDCRAFT_SPOOL.lock().unwrap_or_else(|e| e.into_inner()).clone() {\n"
+            "            spool.shutdown();\n"
+            "        }\n"
+            "        self.inner.session.finish_recovery();\n"
+            "        self.persist_now();\n"
+            "    }\n"
+        )
+    else:
+        persist_on_exit = PERSIST_ON_EXIT_GLOW if eframe_has_glow else PERSIST_ON_EXIT
     persist_env_call = "    install_persist_env(&android_app);\n"
 else:
     persist_support = ""
@@ -2642,8 +3354,22 @@ try:
     # every open failed with "file formats are not available in this build". The launcher needs the
     # `cadcraft-io` crate to install them.
     io_dep = 'cadcraft-io = { path = "../../crates/io" }\n' if app == "cadcraft" else ''
-    craft_dep = 'craft = { workspace = true, features = ["ui", "window", "platform"] }\n' if app == "pdfcraft" else ''
-    wordcraft_dep = 'wordcraft-fonts = { workspace = true }\nwordcraft-control-key = { workspace = true }\n' if app == "wordcraft" else ''
+    if app == "pdfcraft":
+        craft_dep = 'craft = { workspace = true, features = ["ui", "window", "platform"] }\n'
+    elif wordcraft_v20:
+        craft_dep = 'craft = { workspace = true, features = ["ui", "ui-app", "print", "settings", "window", "platform-appearance", "platform-clipboard"] }\n'
+    else:
+        craft_dep = ''
+    if wordcraft_v20:
+        wordcraft_dep = (
+            'wordcraft-fonts = { workspace = true }\n'
+            'wordcraft-control-key = { workspace = true }\n'
+            'wordcraft-proof = { workspace = true }\n'
+        )
+    elif app == "wordcraft":
+        wordcraft_dep = 'wordcraft-fonts = { workspace = true }\nwordcraft-control-key = { workspace = true }\n'
+    else:
+        wordcraft_dep = ''
     figcraft_dep = 'figcraft-text = { workspace = true }\n' if app == "figcraft" else ''
     platform_dep = (
         'filmcraft-platform = { path = "../../crates/platform" }\n'
@@ -2881,6 +3607,12 @@ icon = "@mipmap/ic_launcher"
     else:
         if app == "cadcraft":
             inner_logic = "let _ = frame;\n        self.inner.logic(ctx);\n        self.inner.close_path(ctx);"
+        elif wordcraft_v20:
+            inner_logic = (
+                "let _ = frame;\n"
+                "        self.inner.logic(ctx);\n"
+                "        craft::ui::shell::embed::logic(ctx, || self.inner.close_decision());"
+            )
         elif has_logic:
             inner_logic = "let _ = frame;\n        self.inner.logic(ctx);"
         else:
@@ -2892,9 +3624,16 @@ icon = "@mipmap/ic_launcher"
             )
         elif app == "cadcraft":
             inner_ui = "cadcraft_ui_egui::framework::before_ui(ui.ctx(), frame);\n        self.inner.ui(ui);"
+        elif wordcraft_v20:
+            inner_ui = "craft::ui::shell::embed::before_ui(ui.ctx(), frame);\n        self.inner.ui(ui);"
         else:
             inner_ui = "let _ = frame;\n        self.inner.ui(ui);"
-        if has_raw_hook:
+        if wordcraft_v20:
+            inner_hook = (
+                "let _ = raw;\n"
+                "        craft::ui::shell::embed::before_input(ctx, |out| self.inner.frame_input(out));"
+            )
+        elif has_raw_hook:
             if app == "cadcraft":
                 inner_hook = "self.inner.raw_input_hook(ctx, raw);\n        self.inner.before_input(ctx);"
             elif re.search(r"pub\s+fn\s+raw_input_hook\s*\(\s*&mut\s+self\s*,\s*raw\s*:", ui_text):
@@ -2918,10 +3657,14 @@ icon = "@mipmap/ic_launcher"
             "        }\n"
         )
         viewport_close_guard = (
-            "        if ctx.input(|i| i.viewport().close_requested()) && !self.inner.close_requested() {\n"
-            "            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);\n"
-            "            self.close_asked = true;\n"
-            "        }\n"
+            ""
+            if wordcraft_v20
+            else (
+                "        if ctx.input(|i| i.viewport().close_requested()) && !self.inner.close_requested() {\n"
+                "            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);\n"
+                "            self.close_asked = true;\n"
+                "        }\n"
+            )
         )
     else:
         close_guard_code = ""
@@ -3453,13 +4196,14 @@ fn install_cadcraft_io() {
         saf_fields = "\n    saf_bridge: saf::Bridge,\n    saf_state: std::sync::Arc<SafState>,\n    saf_inbox: SafInbox,"
         saf_new_params = ", saf_bridge: saf::Bridge, saf_state: std::sync::Arc<SafState>, saf_inbox: SafInbox"
         saf_new_init = ", saf_bridge, saf_state, saf_inbox"
-        saf_poll_method = '''
+        saf_poll_delay_ms = 50 if wordcraft_v20 else 220
+        saf_poll_method = f'''
     /// Drain any finished Android file-picker requests and hand the results to the app.
-    fn poll_file_picker(&mut self, ctx: &egui::Context) {
-        if saf_poll(&self.saf_bridge, &self.saf_state, &self.saf_inbox) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(220));
-        }
-    }
+    fn poll_file_picker(&mut self, ctx: &egui::Context) {{
+        if saf_poll(&self.saf_bridge, &self.saf_state, &self.saf_inbox) {{
+            ctx.request_repaint_after(std::time::Duration::from_millis({saf_poll_delay_ms}));
+        }}
+    }}
 '''
         saf_logic_poll = "        self.poll_file_picker(ctx);\n"
         # Open documents the system handed us (ACTION_VIEW/ACTION_SEND). The Activity stages each
@@ -3589,7 +4333,7 @@ fn install_cadcraft_io() {
         )
 
     app_clipboard_init = ""
-    if app == "wordcraft":
+    if app == "wordcraft" and not wordcraft_v20:
         app_clipboard_init = """        let app_clip_text = app.clone();
         inner.services.clipboard_text = Some(Box::new({
             let app = app_clip_text.clone();
@@ -3695,6 +4439,11 @@ fn install_cadcraft_io() {
     else:
         font_ui_line = "system_fonts::install_system_fonts(ui.ctx());"
 
+    clipboard_shortcut_hook = (
+        "        // WordCraft v0.20+ routes Ctrl+C/X/V through craft::ui keymap + WordCraftAndroidClipboard.\n"
+        if wordcraft_v20
+        else "        self.handle_clipboard_shortcuts(raw);\n"
+    )
     shell = f'''
 /// On-device input diagnostics (reported through `adb logcat`).
 ///
@@ -3860,11 +4609,12 @@ impl AndroidShell {{
     /// modifier-based clipboard-shortcut detection never fires there. The shell detects the
     /// shortcuts after [`apply_android_modifiers`] has reconstructed the modifier state and
     /// synthesizes the events egui's widgets (text edits, label selection) expect.
+    #[allow(dead_code)]
     fn handle_clipboard_shortcuts(&mut self, raw: &mut egui::RawInput) {{
         let mut synthesized: Vec<egui::Event> = Vec::new();
         for event in &raw.events {{
             let egui::Event::Key {{ key, pressed: true, modifiers, .. }} = event else {{ continue }};
-            if !modifiers.command && !modifiers.ctrl {{
+            if (!modifiers.command && !modifiers.ctrl) || modifiers.shift || modifiers.alt {{
                 continue;
             }}
             match key {{
@@ -3925,8 +4675,7 @@ impl eframe::App for AndroidShell {{
         self.refresh_fullscreen(raw);
         apply_android_modifiers(&mut self.modifiers, raw);
 {topbar_modifier_hook}        self.map_android_back(raw);
-        self.handle_clipboard_shortcuts(raw);
-{persist_hook}        {inner_hook}
+{clipboard_shortcut_hook}{persist_hook}        {inner_hook}
     }}
 {persist_on_exit}}}
 '''
@@ -4077,7 +4826,7 @@ fn android_main(android_app: android_activity::AndroidApp) {{
     // Vulkan first with a GLES fallback for devices without a usable Vulkan driver, and the
     // adapter's own texture/buffer sizes: egui's 8192 px default cap sends documents wider or
     // taller than that to the CPU compositor (the desktop apps do this in their gpu_canvas).
-    options.wgpu_options.surface.desired_maximum_frame_latency = Some(2);
+    options.wgpu_options.surface.desired_maximum_frame_latency = Some(1);
     let gpu_state_dir = android_app.internal_data_path().or_else(|| android_app.external_data_path()).unwrap_or_else(|| std::path::PathBuf::from("."));
     let gpu_guard = gpu_fallback::configure_wgpu(&mut options, &gpu_state_dir);
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {{
@@ -4173,7 +4922,7 @@ fn android_main(android_app: android_activity::AndroidApp) {{
     // Vulkan first with a GLES fallback for devices without a usable Vulkan driver, and the
     // adapter's own texture/buffer sizes: egui's 8192 px default cap sends documents wider or
     // taller than that to the CPU compositor (the desktop apps do this in their gpu_canvas).
-    options.wgpu_options.surface.desired_maximum_frame_latency = Some(2);
+    options.wgpu_options.surface.desired_maximum_frame_latency = Some(1);
     let gpu_state_dir = android_app.internal_data_path().or_else(|| android_app.external_data_path()).unwrap_or_else(|| std::path::PathBuf::from("."));
     let gpu_guard = gpu_fallback::configure_wgpu(&mut options, &gpu_state_dir);
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {{

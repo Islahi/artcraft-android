@@ -24,8 +24,15 @@ class TestTypingLatencyAndImeFixes(unittest.TestCase):
             self.assertIn("enqueueImeDelta(deleteCodePoints, inserted);", text, rel)
 
             # Cursor navigation / composition interruption must clear the shadow buffer and restart
-            # input without hiding or flashing the soft keyboard.
+            # input synchronously on the UI thread without hiding or flashing the soft keyboard,
+            # and without gating restartInput on hasEditableContent() (prevents Samsung Keyboard
+            # duplicate-word races on physical keyboard navigation/editing keys and screen taps).
             self.assertIn("public void imeResetComposing()", text, rel)
+            self.assertIn("private void resetImeComposingSync()", text, rel)
+            self.assertIn("public boolean dispatchKeyEvent(KeyEvent event)", text, rel)
+            self.assertIn("if (isImeResetKey(event) && !isFromSoftKeyboard(event))", text, rel)
+            self.assertIn("if (action == MotionEvent.ACTION_DOWN) {\n            resetImeComposingSync();", text, rel)
+            self.assertNotIn("inputView.hasEditableContent()", text, rel)
             self.assertIn("BaseInputConnection.removeComposingSpans(editable);", text, rel)
             self.assertIn("imm.restartInput(inputView);", text, rel)
 
@@ -114,17 +121,51 @@ class TestTypingLatencyAndImeFixes(unittest.TestCase):
         self.assertIn("state.pending_rfd.load(Ordering::Acquire) > 0", gen)
         self.assertIn("state.pending_opens.load(Ordering::Acquire) > 0", gen)
 
-    def test_wordcraft_pinned_to_v0191_with_full_android_services(self):
+    def test_wordcraft_v020_full_android_integration_and_snappy_typing(self):
+        # WordCraft is unpinned in catalog.sh so stable tracks official v0.20.2+.
         catalog = (ROOT / "lib" / "catalog.sh").read_text(encoding="utf-8")
-        self.assertIn('wordcraft)\n            if [[ "$BUILD_SOURCE" == "stable" ]]; then\n                BUILD_SOURCE="v0.19.1"', catalog)
+        self.assertNotIn('BUILD_SOURCE="v0.19.1"', catalog)
 
+        # Launcher wires full craft::ui embed lifecycle, SAF Host::files, clipboard, printing,
+        # settings + legacy ui.json migration, user fonts, native frame (no desktop captions),
+        # no duplicate Ctrl+V paste, and 1-frame swapchain latency.
         gen = (ROOT / "lib" / "launcher_generator.py").read_text(encoding="utf-8")
-        self.assertIn("fn saf_file_dialog(", gen)
-        self.assertIn("file_dialog: Some(Box::new(", gen)
-        self.assertIn("print_native: Some(Box::new(", gen)
-        self.assertIn("inner.services.clipboard_html = Some(", gen)
-        self.assertIn("@UI@::UiState::from_json(&bytes)", gen)
-        self.assertIn("self.inner.open_from_platform(path, None)", gen)
+        self.assertIn("wordcraft_v20 = app == \"wordcraft\"", gen)
+        self.assertIn("craft::ui::shell::embed::install(", gen)
+        self.assertIn("craft::ui::shell::embed::before_input(ctx, |out| self.inner.frame_input(out))", gen)
+        self.assertIn("craft::ui::shell::embed::logic(ctx, || self.inner.close_decision())", gen)
+        self.assertIn("craft::ui::shell::embed::before_ui(ui.ctx(), frame)", gen)
+        self.assertIn("impl craft::host::Files for WordCraftAndroidFiles", gen)
+        self.assertIn("impl craft::platform::clipboard::ClipboardBackend for WordCraftAndroidClipboard", gen)
+        self.assertIn("impl craft::print::spool::SpoolBackend for WordCraftPrintBackend", gen)
+        self.assertIn("legacy_ui_json_slots", gen)
+        self.assertIn("load_wordcraft_user_fonts(android_app);", gen)
+        self.assertIn("craft::ui::shell::Frame::Native", gen)
+        self.assertIn("desired_maximum_frame_latency = Some(1);", gen)
+        self.assertIn("(!modifiers.command && !modifiers.ctrl) || modifiers.shift || modifiers.alt", gen)
+
+        # Upstream patches cover scroll speed, caret animation default, high-DPI sync page render,
+        # Linux display server / Browse in WordCraft hiding, and Options folder picker Browse button.
+        patches = (ROOT / "lib" / "upstream_patches.py").read_text(encoding="utf-8")
+        self.assertIn('target_os = "android", target_arch = "wasm32"', patches)
+        self.assertIn('caret_animation: !cfg!(target_os = "android")', patches)
+        self.assertIn('const SYNC_PIXELS: f32 = if cfg!(target_os = "android") { 12.0e6 }', patches)
+        self.assertIn("AfterPick::FolderOption", patches)
+        self.assertIn("map.insert(key.to_string(), json!(path));", patches)
+
+        # About dialog supports v0.20 credits.rs + app/frame.rs first-run open.
+        about = (ROOT / "lib" / "about_dialog.sh").read_text(encoding="utf-8")
+        self.assertIn('credits.rs', about)
+        self.assertIn('crate::dialogs::open(self, "about"', about)
+
+        # Topbar modifiers support v0.20 title_bar.rs + options.rs.
+        topbar = (ROOT / "lib" / "topbar_modifiers.sh").read_text(encoding="utf-8")
+        self.assertIn('chrome" / "title_bar.rs', topbar)
+        self.assertIn('RowSpec::new("general.topbarButtons"', topbar)
+
+        # Release CI builds use thin LTO for faster ARM64 typing/layout performance.
+        build_yml = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        self.assertIn('CARGO_PROFILE_RELEASE_LTO: "thin"', build_yml)
 
 
 if __name__ == "__main__":

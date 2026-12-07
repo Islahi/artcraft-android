@@ -150,10 +150,5 @@ resolve_app_catalog() {
                 BUILD_SOURCE="v0.24.1"
             fi
             ;;
-        wordcraft)
-            if [[ "$BUILD_SOURCE" == "stable" ]]; then
-                BUILD_SOURCE="v0.19.1"
-            fi
-            ;;
     esac
 }

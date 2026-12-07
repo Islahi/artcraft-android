@@ -590,6 +590,124 @@ elif app == "wordcraft":
     ):
         fixed.append("crates/ui-egui/src/options.rs (Dictionaries folder Browse button)")
 
+    # WordCraft v0.20+ Android patches:
+    # 1. Two-finger touch panning emits point deltas directly on Android; the 4.0× Wayland
+    #    multiplier makes scrolling 4× too fast on tablets/phones.
+    if fix(
+        "crates/ui-egui/src/scroll.rs",
+        'const NORMAL_TOUCHPAD_FACTOR: f32 = if cfg!(any(target_os = "macos", target_arch = "wasm32")) { 1.0 } else { 4.0 };',
+        'const NORMAL_TOUCHPAD_FACTOR: f32 = if cfg!(any(target_os = "macos", target_os = "android", target_arch = "wasm32")) { 1.0 } else { 4.0 };',
+    ):
+        fixed.append("crates/ui-egui/src/scroll.rs (1.0x Android touch scroll speed)")
+
+    # 2. Default caret glide/fade animation off on Android for snappier physical-keyboard typing
+    #    (still user-toggleable in File > Options > Advanced > Animation).
+    if fix(
+        "crates/ui-egui/src/prefs.rs",
+        "            caret_animation: true,\n",
+        '            caret_animation: !cfg!(target_os = "android"),\n',
+    ):
+        fixed.append("crates/ui-egui/src/prefs.rs (snappier non-gliding caret default on Android)")
+
+    # 3. Render high-DPI tablet caret pages synchronously in the keystroke's own frame instead of
+    #    deferring every keystroke to a background worker thread (which added 1-2 frames of typing
+    #    lag on 2560x1600+ displays like Galaxy Tab S9).
+    if fix(
+        "crates/ui-egui/src/canvas/source.rs",
+        "const SYNC_PIXELS: f32 = 4.0e6;",
+        'const SYNC_PIXELS: f32 = if cfg!(target_os = "android") { 12.0e6 } else { 4.0e6 };',
+    ):
+        fixed.append("crates/ui-egui/src/canvas/source.rs (synchronous high-DPI caret page render on Android)")
+
+    # 4. Hide desktop-only Linux display server option and built-in file browser buttons on Android.
+    if fix(
+        "crates/ui-egui/src/options.rs",
+        '        if cfg!(all(unix, not(target_os = "macos"))) {\n            use crate::DisplayServer;',
+        '        if cfg!(all(unix, not(target_os = "macos"), not(target_os = "android"))) {\n            use crate::DisplayServer;',
+    ):
+        fixed.append("crates/ui-egui/src/options.rs (hide Linux display server on Android)")
+    if fix(
+        "crates/ui-egui/src/backstage/home.rs",
+        '    #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]\n    if clicked(\n        &Button::new(label("Browse in WordCraft…"))',
+        '    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_arch = "wasm32")))]\n    if clicked(\n        &Button::new(label("Browse in WordCraft…"))',
+    ):
+        fixed.append("crates/ui-egui/src/backstage/home.rs (hide desktop Browse in WordCraft on Android)")
+    if fix(
+        "crates/ui-egui/src/backstage/pages.rs",
+        '    #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]\n    if clicked(&Button::new(label("Browse in WordCraft…")).id_salt("save-as-browse-own").show(ui)) {',
+        '    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_arch = "wasm32")))]\n    if clicked(&Button::new(label("Browse in WordCraft…")).id_salt("save-as-browse-own").show(ui)) {',
+    ):
+        fixed.append("crates/ui-egui/src/backstage/pages.rs (hide desktop Save As browser on Android)")
+
+    # 5. Add a native Browse… folder picker button to WordCraft v0.20+ Options folder rows
+    #    (Language > Dictionaries folder and Advanced > User templates).
+    if (src / "crates/ui-egui/src/file_dialogs.rs").is_file() and "use craft::host::{" in read("crates/ui-egui/src/file_dialogs.rs"):
+        if fix(
+            "crates/ui-egui/src/file_dialogs.rs",
+            '    /// Import the picked Word bibliography file (`b:Sources`: Word\'s `Sources.xml`) into the\n'
+            '    /// document through Manage Sources (#2640).\n'
+            '    #[cfg(not(target_arch = "wasm32"))]\n'
+            '    Sources,\n}',
+            '    /// Import the picked Word bibliography file (`b:Sources`: Word\'s `Sources.xml`) into the\n'
+            '    /// document through Manage Sources (#2640).\n'
+            '    #[cfg(not(target_arch = "wasm32"))]\n'
+            '    Sources,\n'
+            '    /// Set a folder option in File > Options (Dictionaries folder, User templates).\n'
+            '    FolderOption { key: &\'static str },\n}',
+        ):
+            fixed.append("crates/ui-egui/src/file_dialogs.rs (AfterPick::FolderOption)")
+        if fix(
+            "crates/ui-egui/src/file_dialogs.rs",
+            '            AfterPick::Recipients => {\n'
+            '                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };\n'
+            '                self.load_recipients(json!({"path": path}))\n'
+            '            }',
+            '            AfterPick::FolderOption { key } => {\n'
+            '                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };\n'
+            '                let mut map = serde_json::Map::new();\n'
+            '                map.insert(key.to_string(), json!(path));\n'
+            '                self.run("file.options", Value::Object(map))\n'
+            '            }\n'
+            '            AfterPick::Recipients => {\n'
+            '                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };\n'
+            '                self.load_recipients(json!({"path": path}))\n'
+            '            }',
+        ):
+            fixed.append("crates/ui-egui/src/file_dialogs.rs (finish_pick FolderOption)")
+        if fix(
+            "crates/ui-egui/src/options.rs",
+            '            let clear = Button::new(tl!("Clear")).enabled(!saved.is_empty()).show(ui).clicked();\n'
+            '            if apply {\n'
+            '                self.set(key, PrefValue::Text(typed));\n'
+            '                changed = true;\n'
+            '            } else if clear {\n'
+            '                self.set(key, PrefValue::Text(String::new()));\n'
+            '                draft.text.clear();\n'
+            '                changed = true;\n'
+            '            }',
+            '            let clear = Button::new(tl!("Clear")).enabled(!saved.is_empty()).show(ui).clicked();\n'
+            '            let browse = Button::new(tl!("Browse…")).show(ui).clicked();\n'
+            '            if apply {\n'
+            '                self.set(key, PrefValue::Text(typed));\n'
+            '                changed = true;\n'
+            '            } else if clear {\n'
+            '                self.set(key, PrefValue::Text(String::new()));\n'
+            '                draft.text.clear();\n'
+            '                changed = true;\n'
+            '            } else if browse {\n'
+            '                let (purpose, option_key) = if key == "advanced.templatesFolder" {\n'
+            '                    ("templates", "userTemplatesFolder")\n'
+            '                } else {\n'
+            '                    ("dictionaries", "dictionariesFolder")\n'
+            '                };\n'
+            '                let _ = self.app.ask_file(\n'
+            '                    craft::host::PickRequest::folder(purpose),\n'
+            '                    crate::file_dialogs::AfterPick::FolderOption { key: option_key },\n'
+            '                );\n'
+            '            }',
+        ):
+            fixed.append("crates/ui-egui/src/options.rs (folder_row Browse button)")
+
 elif app == "lightcraft":
     # Interactive slider / curve performance on Android:
     # 1. Whole-frame drafts on high-DPI Android screens rendered at full 2560px canvas resolution,

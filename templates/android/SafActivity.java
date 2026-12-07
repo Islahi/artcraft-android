@@ -220,21 +220,61 @@ public final class __CLASS__ extends NativeActivity {
         imeShowWithFlags(true);
     }
 
+    private void resetImeComposingSync() {
+        try {
+            if (inputView != null && inputView.getVisibility() == View.VISIBLE) {
+                inputView.clearEditable();
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.restartInput(inputView);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean isImeResetKey(KeyEvent event) {
+        if (event == null || event.getAction() != KeyEvent.ACTION_DOWN) {
+            return false;
+        }
+        int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_UNKNOWN
+                || code == KeyEvent.KEYCODE_SHIFT_LEFT || code == KeyEvent.KEYCODE_SHIFT_RIGHT
+                || code == KeyEvent.KEYCODE_CTRL_LEFT || code == KeyEvent.KEYCODE_CTRL_RIGHT
+                || code == KeyEvent.KEYCODE_ALT_LEFT || code == KeyEvent.KEYCODE_ALT_RIGHT
+                || code == KeyEvent.KEYCODE_META_LEFT || code == KeyEvent.KEYCODE_META_RIGHT
+                || code == KeyEvent.KEYCODE_CAPS_LOCK || code == KeyEvent.KEYCODE_NUM_LOCK
+                || code == KeyEvent.KEYCODE_SCROLL_LOCK || code == KeyEvent.KEYCODE_FUNCTION) {
+            return false;
+        }
+        if (event.isCtrlPressed() || event.isMetaPressed() || event.isAltPressed()) {
+            return true;
+        }
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_MOVE_HOME:
+            case KeyEvent.KEYCODE_MOVE_END:
+            case KeyEvent.KEYCODE_PAGE_UP:
+            case KeyEvent.KEYCODE_PAGE_DOWN:
+            case KeyEvent.KEYCODE_TAB:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
+            case KeyEvent.KEYCODE_DEL:
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+            case KeyEvent.KEYCODE_ESCAPE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     public void imeResetComposing() {
         if (inputView == null) {
             return;
         }
-        Runnable r = () -> {
-            try {
-                if (inputView != null && inputView.getVisibility() == View.VISIBLE && inputView.hasEditableContent()) {
-                    inputView.clearEditable();
-                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                    if (imm != null) {
-                        imm.restartInput(inputView);
-                    }
-                }
-            } catch (Throwable ignored) {}
-        };
+        Runnable r = this::resetImeComposingSync;
         if (Looper.myLooper() == Looper.getMainLooper()) {
             r.run();
         } else {
@@ -2271,6 +2311,14 @@ public final class __CLASS__ extends NativeActivity {
     private boolean sideButtonHeld = false;
 
     @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (isImeResetKey(event) && !isFromSoftKeyboard(event)) {
+            resetImeComposingSync();
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
         if (e == null) return super.dispatchTouchEvent(e);
         // Translate Samsung S-Pen side-button actions (211 down, 212 up, 213 move, 214 cancel)
@@ -2282,6 +2330,9 @@ public final class __CLASS__ extends NativeActivity {
         }
 
         int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            resetImeComposingSync();
+        }
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             int i = e.getActionIndex();
             int tool = e.getToolType(i);
