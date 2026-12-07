@@ -708,6 +708,53 @@ elif app == "wordcraft":
         ):
             fixed.append("crates/ui-egui/src/options.rs (folder_row Browse button)")
 
+    # 6. Keep craft::font_manager::Catalog::global() (the v0.20+ font dropdown catalog) in sync
+    #    with wordcraft_fonts::FontDb::global(): rescan Catalog when Add Font… / Remove Added Font
+    #    updates FontDb, and relayout + refresh previews when Catalog finishes scanning external
+    #    Android fonts (/storage/emulated/0/Fonts, config/wordcraft/fonts).
+    if fix(
+        "crates/ui-egui/src/app/fonts.rs",
+        "    pub(crate) fn watch_fonts(&mut self, ctx: &egui::Context) {\n"
+        "        let db = wordcraft_fonts::FontDb::global();\n"
+        "        let generation = db.generation();\n"
+        "        if generation == self.font_generation {\n"
+        "            return;\n"
+        "        }\n"
+        "        self.font_generation = generation;\n"
+        "        self.session.relayout();\n"
+        "        self.previews.fonts_changed();\n"
+        "        ctx.request_repaint();\n"
+        "    }",
+        "    pub(crate) fn watch_fonts(&mut self, ctx: &egui::Context) {\n"
+        "        static LAST_CATALOG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);\n"
+        "        let db = wordcraft_fonts::FontDb::global();\n"
+        "        let generation = db.generation();\n"
+        "        let db_changed = generation != self.font_generation;\n"
+        "        let catalog = craft::font_manager::Catalog::global();\n"
+        "        let cat_gen = if catalog.is_ready() { catalog.generation() } else { 0 };\n"
+        "        let cat_changed = cat_gen != 0 && LAST_CATALOG_GEN.swap(cat_gen, std::sync::atomic::Ordering::AcqRel) != cat_gen;\n"
+        "        if !db_changed && !cat_changed {\n"
+        "            return;\n"
+        "        }\n"
+        "        if db_changed {\n"
+        "            self.font_generation = generation;\n"
+        "            #[cfg(not(target_arch = \"wasm32\"))]\n"
+        "            {\n"
+        "                let cat = std::sync::Arc::clone(catalog);\n"
+        "                let repaint_ctx = ctx.clone();\n"
+        "                let _ = std::thread::Builder::new().name(\"font-catalog-rescan\".into()).spawn(move || {\n"
+        "                    let _ = cat.rescan();\n"
+        "                    repaint_ctx.request_repaint();\n"
+        "                });\n"
+        "            }\n"
+        "        }\n"
+        "        self.session.relayout();\n"
+        "        self.previews.fonts_changed();\n"
+        "        ctx.request_repaint();\n"
+        "    }",
+    ):
+        fixed.append("crates/ui-egui/src/app/fonts.rs (sync Catalog::global() with external and added fonts)")
+
 elif app == "lightcraft":
     # Interactive slider / curve performance on Android:
     # 1. Whole-frame drafts on high-DPI Android screens rendered at full 2560px canvas resolution,

@@ -36,7 +36,7 @@ marker = android_dir / ".artcraft-android-builder-generated"
 # Bump this whenever the generated launcher template changes so stale wrappers (which live in the
 # source checkout and would otherwise be preserved forever) are regenerated automatically instead
 # of failing against a newer app API.
-GENERATOR_VERSION = "87"
+GENERATOR_VERSION = "88"
 
 # A complete adapter supplied by the user wins over auto-detection. This folder is maintained
 # inside the builder, while its contents are copied into this source checkout.
@@ -1709,49 +1709,91 @@ static WORDCRAFT_SETTINGS: Mutex<Option<craft::settings::SharedSettings<wordcraf
 static WORDCRAFT_SPOOL: Mutex<Option<craft::print::spool::Spool>> = Mutex::new(None);
 static LAST_LOADED_FONT_STATE: Mutex<Option<Vec<(PathBuf, u64, u64)>>> = Mutex::new(None);
 
-pub fn load_wordcraft_user_fonts(app: &AndroidApp) {
-    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+fn font_dir_fingerprint(dir: &Path) -> (PathBuf, u64, u64) {
+    let mut entries: u64 = 0;
+    let mut latest_mtime: u64 = std::fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|s| s.as_nanos() as u64)
+        .unwrap_or(0);
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            entries = entries.saturating_add(1);
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(sub_rd) = std::fs::read_dir(&path) {
+                    entries = entries.saturating_add(sub_rd.flatten().count() as u64);
+                }
+                if let Some(t) = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|s| s.as_nanos() as u64)
+                {
+                    latest_mtime = latest_mtime.max(t);
+                }
+            }
+        }
+    }
+    (dir.to_path_buf(), entries, latest_mtime)
+}
 
-    // 1. Shared storage fonts folders
+pub fn load_wordcraft_user_fonts(app: &AndroidApp) {
+    load_wordcraft_user_fonts_with_ctx(app, None);
+}
+
+pub fn load_wordcraft_user_fonts_with_ctx(app: &AndroidApp, ctx: Option<&egui::Context>) {
+    let mut shared_dirs: Vec<PathBuf> = Vec::new();
+    let mut private_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    let mut push_unique = |list: &mut Vec<PathBuf>, dir: PathBuf| {
+        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen_canon.insert(key) {
+            list.push(dir);
+        }
+    };
+
+    // 1. Shared storage fonts folders (e.g. /storage/emulated/0/Fonts)
     for shared in ["/storage/emulated/0/Fonts", "/sdcard/Fonts"] {
         let p = PathBuf::from(shared);
-        if p.is_dir() && !candidate_dirs.contains(&p) {
-            candidate_dirs.push(p);
+        if p.is_dir() {
+            push_unique(&mut shared_dirs, p);
         }
     }
 
-    // 2. App-private external data fonts folder
+    // 2. App-private external and internal user font folders
     if let Some(base) = app_data_dir(app) {
-        let p = base.join("fonts");
-        let _ = std::fs::create_dir_all(&p);
-        if !candidate_dirs.contains(&p) {
-            candidate_dirs.push(p);
+        let fonts = base.join("fonts");
+        let _ = std::fs::create_dir_all(&fonts);
+        push_unique(&mut private_dirs, fonts);
+        let custom = base.join("custom-fonts");
+        if custom.is_dir() {
+            push_unique(&mut private_dirs, custom);
+        }
+    }
+    if let Some(internal) = app.internal_data_path() {
+        let custom = internal.join("custom-fonts");
+        if custom.is_dir() {
+            push_unique(&mut private_dirs, custom);
         }
     }
 
-    // 3. Settings dir fonts folder (e.g. config/wordcraft/fonts)
+    // 3. Settings dir fonts folder (e.g. config/wordcraft/fonts) — writable Add Font… destination
     let settings_font_dir = wordcraft_control_key::settings_dir().map(|d| d.join("fonts"));
     if let Some(ref dir) = settings_font_dir {
         let _ = std::fs::create_dir_all(dir);
-        if !candidate_dirs.contains(dir) {
-            candidate_dirs.push(dir.clone());
-        }
+        push_unique(&mut private_dirs, dir.clone());
     }
 
-    // Fingerprint candidate folders to avoid redundant reloads on refocus
-    let current_state: Vec<(PathBuf, u64, u64)> = candidate_dirs
-        .iter()
-        .map(|d| {
-            let entries = std::fs::read_dir(d).map(|rd| rd.flatten().count() as u64).unwrap_or(0);
-            let modified = std::fs::metadata(d)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|s| s.as_nanos() as u64)
-                .unwrap_or(0);
-            (d.clone(), entries, modified)
-        })
-        .collect();
+    let mut all_dirs: Vec<PathBuf> = Vec::with_capacity(shared_dirs.len() + private_dirs.len());
+    all_dirs.extend(shared_dirs.iter().cloned());
+    all_dirs.extend(private_dirs.iter().cloned());
+
+    // Fingerprint candidate folders to avoid redundant reloads on refocus, while still catching
+    // newly granted All Files Access or fonts copied into /storage/emulated/0/Fonts.
+    let current_state: Vec<(PathBuf, u64, u64)> = all_dirs.iter().map(|d| font_dir_fingerprint(d)).collect();
 
     {
         let mut guard = LAST_LOADED_FONT_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1761,8 +1803,24 @@ pub fn load_wordcraft_user_fonts(app: &AndroidApp) {
         *guard = Some(current_state);
     }
 
+    // Register WordCraft's bundled faces + all Android user/external font folders into
+    // craft::font_manager::Catalog::global(), which backs WordCraft v0.20+'s font dropdowns.
+    static BUNDLED_CATALOG_INIT: std::sync::Once = std::sync::Once::new();
+    let catalog = craft::font_manager::Catalog::global();
+    BUNDLED_CATALOG_INIT.call_once(|| {
+        for &bytes in wordcraft_fonts::bundled() {
+            let _ = catalog.add_static(bytes, craft::font_manager::Source::Bundled);
+        }
+        for font in wordcraft_fonts::CRAFT_FONTS {
+            let _ = catalog.add_static(font.bytes, craft::font_manager::Source::Bundled);
+        }
+    });
+    catalog.set_app_dirs(all_dirs);
+
+    // Load small app-private user font folders synchronously and point FontDb's writable user font
+    // folder at settings_dir/fonts so `Add Font…` persists across restarts.
     let db = wordcraft_fonts::FontDb::global();
-    for dir in &candidate_dirs {
+    for dir in &private_dirs {
         if dir.is_dir() {
             let (loaded, skipped) = db.load_user_fonts(dir);
             if !loaded.is_empty() || !skipped.is_empty() {
@@ -1770,16 +1828,35 @@ pub fn load_wordcraft_user_fonts(app: &AndroidApp) {
             }
         }
     }
-
-    // Direct user_font_dir to the persistent writable folder so font.add saves there
     if let Some(ref dir) = settings_font_dir {
         db.load_user_fonts(dir);
     } else if let Some(base) = app_data_dir(app) {
         db.load_user_fonts(&base.join("fonts"));
     }
 
-    let _ = db.load_system_fonts();
     wordcraft_engine::packs::use_font_store(true);
+
+    // Scan Android system fonts + /storage/emulated/0/Fonts lazily (header-only) into both FontDb
+    // and craft::font_manager::Catalog on a background thread so startup and refocus never stall.
+    let cat = Arc::clone(catalog);
+    let repaint_ctx = ctx.cloned();
+    if std::thread::Builder::new()
+        .name("wordcraft-font-scan".into())
+        .spawn(move || {
+            system_fonts::refresh_font_links();
+            let sys_faces = db.load_system_fonts();
+            let cat_faces = cat.rescan();
+            log::info!("WordCraft fonts indexed: {sys_faces} FontDb system faces, {cat_faces} Catalog faces");
+            if let Some(c) = repaint_ctx {
+                c.request_repaint();
+            }
+        })
+        .is_err()
+    {
+        system_fonts::refresh_font_links();
+        let _ = db.load_system_fonts();
+        let _ = catalog.rescan();
+    }
 }
 
 pub fn saf_new_state() -> Arc<SafState> {
@@ -2173,7 +2250,7 @@ fn wordcraft_android_build(
     saf_state: &Arc<SafState>,
     dark_mode: bool,
 ) -> WordApp {
-    load_wordcraft_user_fonts(android_app);
+    load_wordcraft_user_fonts_with_ctx(android_app, Some(&cc.egui_ctx));
     let (settings, report) = open_wordcraft_settings(android_app);
     *WORDCRAFT_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings.clone());
 
@@ -3146,7 +3223,13 @@ fn persist_save(inner: &mut {app_type}, dir: &std::path::Path) {{
     persist_logic = "        self.persist_tick();\n"
     persist_hook = PERSIST_HOOK
     if app == "wordcraft":
-        persist_hook += """        if raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(true))) {
+        if wordcraft_v20:
+            persist_hook += """        if raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(true))) {
+            load_wordcraft_user_fonts_with_ctx(&self.app, Some(ctx));
+        }
+"""
+        else:
+            persist_hook += """        if raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(true))) {
             load_wordcraft_user_fonts(&self.app);
         }
 """
@@ -3357,7 +3440,7 @@ try:
     if app == "pdfcraft":
         craft_dep = 'craft = { workspace = true, features = ["ui", "window", "platform"] }\n'
     elif wordcraft_v20:
-        craft_dep = 'craft = { workspace = true, features = ["ui", "ui-app", "print", "settings", "window", "platform-appearance", "platform-clipboard"] }\n'
+        craft_dep = 'craft = { workspace = true, features = ["ui", "ui-app", "font-manager", "print", "settings", "window", "platform-appearance", "platform-clipboard"] }\n'
     else:
         craft_dep = ''
     if wordcraft_v20:

@@ -604,6 +604,53 @@ pub(super) fn owns(_state: &mut State, _owner: &[u8]) -> Option<bool> {
             except Exception:
                 pass
 
+        # 5. Let craft-font-catalog discover Android system and user fonts (/storage/emulated/0/Fonts,
+        #    /sdcard/Fonts, $HOME/.fonts, $FONTCONFIG_FILE, $XDG_CONFIG_HOME/wordcraft/fonts)
+        #    instead of returning Os::None (which leaves Catalog::global() empty of external fonts
+        #    in WordCraft v0.20+ and other craft-font-manager pickers).
+        for env_rs in base.glob("craft-libs-*/**/font-catalog/src/env.rs"):
+            try:
+                env_rs.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+                text = env_rs.read_text()
+                changed = False
+                old_os = 'if cfg!(target_arch = "wasm32") || cfg!(target_os = "android") || cfg!(target_os = "ios") {'
+                new_os = 'if cfg!(target_arch = "wasm32") || cfg!(target_os = "ios") {'
+                if old_os in text:
+                    text = text.replace(old_os, new_os, 1)
+                    changed = True
+                old_unix = (
+                    "        Os::Unix => {\n"
+                    "            dirs.extend(\n"
+                    '                ["/usr/share/fonts", "/usr/local/share/fonts", "/run/host/fonts", "/run/host/local-fonts", "/run/host/user-fonts"]\n'
+                    "                    .map(|d| env.rooted(d)),\n"
+                    "            );"
+                )
+                new_unix = (
+                    "        Os::Unix => {\n"
+                    "            dirs.extend(\n"
+                    '                ["/usr/share/fonts", "/usr/local/share/fonts", "/run/host/fonts", "/run/host/local-fonts", "/run/host/user-fonts"]\n'
+                    "                    .map(|d| env.rooted(d)),\n"
+                    "            );\n"
+                    '            if cfg!(target_os = "android") {\n'
+                    "                dirs.extend(\n"
+                    '                    ["/system/fonts", "/product/fonts", "/storage/emulated/0/Fonts", "/sdcard/Fonts"]\n'
+                    "                        .map(|d| env.rooted(d)),\n"
+                    "                );\n"
+                    "                if let Some(cfg) = env.config_home() {\n"
+                    '                    dirs.push(cfg.join("wordcraft/fonts"));\n'
+                    '                    dirs.push(cfg.join("fonts"));\n'
+                    "                }\n"
+                    "            }"
+                )
+                if old_unix in text and '"/storage/emulated/0/Fonts"' not in text:
+                    text = text.replace(old_unix, new_unix, 1)
+                    changed = True
+                if changed:
+                    env_rs.write_text(text)
+                    print(f"  -> patched craft-font-catalog Android font discovery in {env_rs}")
+            except Exception:
+                pass
+
 
 def patch_wgpu_registry(cargo_home: Path | None = None) -> None:
     """Hot-patch wgpu crates in Cargo registry for Adreno Vulkan swapchain support."""

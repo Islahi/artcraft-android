@@ -253,6 +253,53 @@ class TestBuildPatches(unittest.TestCase):
             )
             self.assertEqual(offer.read_text(), before)
 
+    def test_craft_font_catalog_discovers_android_fonts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo_home = Path(tmp) / "cargo"
+            env_rs = cargo_home / "git" / "checkouts" / "craft-libs-abc" / "476e89c" / "crates" / "font-catalog" / "src" / "env.rs"
+            env_rs.parent.mkdir(parents=True)
+            env_rs.write_text(
+                'impl Os {\n'
+                '    pub fn current() -> Self {\n'
+                '        if cfg!(target_arch = "wasm32") || cfg!(target_os = "android") || cfg!(target_os = "ios") {\n'
+                '            Self::None\n'
+                '        } else {\n'
+                '            Self::Unix\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+                'pub fn font_dirs(env: &FontEnv) -> Vec<PathBuf> {\n'
+                '    match env.os {\n'
+                '        Os::Unix => {\n'
+                '            dirs.extend(\n'
+                '                ["/usr/share/fonts", "/usr/local/share/fonts", "/run/host/fonts", "/run/host/local-fonts", "/run/host/user-fonts"]\n'
+                '                    .map(|d| env.rooted(d)),\n'
+                '            );\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "lib" / "cargo_patches.py"), "patch-craft-libs", str(cargo_home)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = env_rs.read_text()
+            self.assertIn('if cfg!(target_arch = "wasm32") || cfg!(target_os = "ios") {', text)
+            self.assertNotIn('|| cfg!(target_os = "android") ||', text)
+            self.assertIn('"/storage/emulated/0/Fonts"', text)
+            self.assertIn('cfg.join("wordcraft/fonts")', text)
+            # Idempotent: a second run leaves the file unchanged.
+            before = text
+            result2 = subprocess.run(
+                [sys.executable, str(ROOT / "lib" / "cargo_patches.py"), "patch-craft-libs", str(cargo_home)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result2.returncode, 0, result2.stderr)
+            self.assertEqual(env_rs.read_text(), before)
+
 
     def test_ffmpeg_downloads_retry_transient_errors(self):
         text = (ROOT / "lib" / "ffmpeg_android.sh").read_text()

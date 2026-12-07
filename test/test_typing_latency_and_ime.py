@@ -139,19 +139,25 @@ class TestTypingLatencyAndImeFixes(unittest.TestCase):
         self.assertIn("impl craft::platform::clipboard::ClipboardBackend for WordCraftAndroidClipboard", gen)
         self.assertIn("impl craft::print::spool::SpoolBackend for WordCraftPrintBackend", gen)
         self.assertIn("legacy_ui_json_slots", gen)
-        self.assertIn("load_wordcraft_user_fonts(android_app);", gen)
+        self.assertIn("load_wordcraft_user_fonts_with_ctx(android_app, Some(&cc.egui_ctx));", gen)
+        self.assertIn("craft::font_manager::Catalog::global()", gen)
+        self.assertIn("catalog.set_app_dirs(all_dirs);", gen)
+        self.assertIn('"font-manager"', gen)
         self.assertIn("craft::ui::shell::Frame::Native", gen)
         self.assertIn("desired_maximum_frame_latency = Some(1);", gen)
         self.assertIn("(!modifiers.command && !modifiers.ctrl) || modifiers.shift || modifiers.alt", gen)
 
         # Upstream patches cover scroll speed, caret animation default, high-DPI sync page render,
-        # Linux display server / Browse in WordCraft hiding, and Options folder picker Browse button.
+        # Linux display server / Browse in WordCraft hiding, Options folder picker Browse button,
+        # and Catalog::global() font rescanning when fonts change.
         patches = (ROOT / "lib" / "upstream_patches.py").read_text(encoding="utf-8")
         self.assertIn('target_os = "android", target_arch = "wasm32"', patches)
         self.assertIn('caret_animation: !cfg!(target_os = "android")', patches)
         self.assertIn('const SYNC_PIXELS: f32 = if cfg!(target_os = "android") { 12.0e6 }', patches)
         self.assertIn("AfterPick::FolderOption", patches)
         self.assertIn("map.insert(key.to_string(), json!(path));", patches)
+        self.assertIn("crates/ui-egui/src/app/fonts.rs", patches)
+        self.assertIn("craft::font_manager::Catalog::global()", patches)
 
         # About dialog supports v0.20 credits.rs + app/frame.rs first-run open.
         about = (ROOT / "lib" / "about_dialog.sh").read_text(encoding="utf-8")
