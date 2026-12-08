@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def read(rel: str) -> str:
     """The text of `rel`, or `""` when the checkout does not have it (a partial fixture)."""
     try:
-        return (src / rel).read_text()
+        return (src / rel).read_text(encoding="utf-8")
     except OSError:
         return ""
 
@@ -33,12 +33,12 @@ def fix(rel: str, old: str, new: str) -> bool:
     """Replace the single `old` in `rel` with `new`, unless it is already gone or already fixed."""
     path = src / rel
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return False
     if old not in text or new in text or text.count(old) != 1:
         return False
-    path.write_text(text.replace(old, new, 1))
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
     return True
 
 
@@ -46,12 +46,12 @@ def fix_all(rel: str, old: str, new: str) -> bool:
     """Replace all occurrences of `old` in `rel` with `new`, unless it is already gone."""
     path = src / rel
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return False
     if old not in text:
         return False
-    path.write_text(text.replace(old, new))
+    path.write_text(text.replace(old, new), encoding="utf-8")
     return True
 
 
@@ -499,7 +499,7 @@ elif app == "wordcraft":
         fixed.append("crates/ui-egui/src/print_page.rs (hide desktop browser on Android)")
 
     # Add a Browse… folder picker button beside Clear in Options › Language › Dictionaries (#142).
-    if (src / "crates/ui-egui/src/file_dialogs.rs").is_file() and "enum FileDialogRequest" in (src / "crates/ui-egui/src/file_dialogs.rs").read_text():
+    if (src / "crates/ui-egui/src/file_dialogs.rs").is_file() and "enum FileDialogRequest" in read("crates/ui-egui/src/file_dialogs.rs"):
         if fix(
             "crates/ui-egui/src/file_dialogs.rs",
             '    Save { name: String, dir: Option<String> },\n}',
@@ -781,6 +781,237 @@ elif app == "wordcraft":
         "    }",
     ):
         fixed.append("crates/ui-egui/src/app/fonts.rs (sync Catalog::global() with external and added fonts)")
+
+    # 7. Make Home › Paragraph › Line and Paragraph Spacing toggle its menu labels dynamically
+    #    between "Add Space Before/After Paragraph" and "Remove Space Before/After Paragraph"
+    #    based on the selected paragraphs' resolved spacing (matching Word), check the active
+    #    multiple line spacing, evaluate multi-paragraph selections consistently across both UI
+    #    and engine commands, and include paragraph spacing in ribbon_slot_version so MemoView
+    #    always reflects spacing changes immediately.
+    if fix(
+        "crates/engine/src/cmd/para/format.rs",
+        "pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {\n"
+        "    let story = s.sel.focus.story;\n"
+        "    for path in crate::cmd::selected_paths(s) {\n"
+        "        let para = s.doc.para_mut(story, &path)?;\n"
+        "        f(&mut para.props);\n"
+        "        para.touch();\n"
+        "    }\n"
+        "    sel_result(s)\n"
+        "}",
+        "pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {\n"
+        "    let story = s.sel.focus.story;\n"
+        "    for path in crate::cmd::selected_paths(s) {\n"
+        "        let para = s.doc.para_mut(story, &path)?;\n"
+        "        f(&mut para.props);\n"
+        "        para.touch();\n"
+        "    }\n"
+        "    sel_result(s)\n"
+        "}\n"
+        "\n"
+        "/// Whether any selected paragraph has resolved space before (including automatic spacing).\n"
+        "pub fn selection_has_space_before(s: &Session) -> bool {\n"
+        "    let story = s.sel.focus.story;\n"
+        "    let paths = crate::cmd::selected_paths(s);\n"
+        "    if paths.is_empty() {\n"
+        "        let r = cur(s);\n"
+        "        return r.space_before > 0.0 || r.before_auto;\n"
+        "    }\n"
+        "    paths.iter().any(|path| {\n"
+        "        s.doc.para(story, path).is_some_and(|p| {\n"
+        "            let r = s.doc.styles.resolve_para(&p.props);\n"
+        "            r.space_before > 0.0 || r.before_auto\n"
+        "        })\n"
+        "    })\n"
+        "}\n"
+        "\n"
+        "/// Whether any selected paragraph has resolved space after (including automatic spacing).\n"
+        "pub fn selection_has_space_after(s: &Session) -> bool {\n"
+        "    let story = s.sel.focus.story;\n"
+        "    let paths = crate::cmd::selected_paths(s);\n"
+        "    if paths.is_empty() {\n"
+        "        let r = cur(s);\n"
+        "        return r.space_after > 0.0 || r.after_auto;\n"
+        "    }\n"
+        "    paths.iter().any(|path| {\n"
+        "        s.doc.para(story, path).is_some_and(|p| {\n"
+        "            let r = s.doc.styles.resolve_para(&p.props);\n"
+        "            r.space_after > 0.0 || r.after_auto\n"
+        "        })\n"
+        "    })\n"
+        "}\n"
+        "\n"
+        "pub(super) fn toggle_space_before(s: &mut Session) -> CmdResult {\n"
+        "    let has = selection_has_space_before(s);\n"
+        "    let target = if has { 0.0 } else { 12.0 };\n"
+        "    let story = s.sel.focus.story;\n"
+        "    for path in crate::cmd::selected_paths(s) {\n"
+        "        let auto = s.doc.para(story, &path).is_some_and(|p| s.doc.styles.resolve_para(&p.props).before_auto);\n"
+        "        let para = s.doc.para_mut(story, &path)?;\n"
+        "        para.props.space_before = Some(target);\n"
+        "        if auto {\n"
+        "            para.props.space_before_auto = Some(false);\n"
+        "        }\n"
+        "        para.touch();\n"
+        "    }\n"
+        "    sel_result(s)\n"
+        "}\n"
+        "\n"
+        "pub(super) fn toggle_space_after(s: &mut Session) -> CmdResult {\n"
+        "    let has = selection_has_space_after(s);\n"
+        "    let target = if has { 0.0 } else { 8.0 };\n"
+        "    let story = s.sel.focus.story;\n"
+        "    for path in crate::cmd::selected_paths(s) {\n"
+        "        let auto = s.doc.para(story, &path).is_some_and(|p| s.doc.styles.resolve_para(&p.props).after_auto);\n"
+        "        let para = s.doc.para_mut(story, &path)?;\n"
+        "        para.props.space_after = Some(target);\n"
+        "        if auto {\n"
+        "            para.props.space_after_auto = Some(false);\n"
+        "        }\n"
+        "        para.touch();\n"
+        "    }\n"
+        "    sel_result(s)\n"
+        "}",
+    ):
+        fixed.append("crates/engine/src/cmd/para/format.rs (selection paragraph spacing toggle helpers)")
+    if fix(
+        "crates/engine/src/cmd/para.rs",
+        "use format::{align, asian_typography, cur, direction, line_spacing, ls, set_align, set_props, tog};\n"
+        "pub use format::{cur as selection_para, fmt, indent, outdent};",
+        "use format::{align, asian_typography, cur, direction, line_spacing, ls, set_align, set_props, tog, toggle_space_after, toggle_space_before};\n"
+        "pub use format::{cur as selection_para, fmt, indent, outdent, selection_has_space_after, selection_has_space_before};",
+    ):
+        fixed.append("crates/engine/src/cmd/para.rs (re-export selection spacing helpers)")
+    if fix(
+        "crates/engine/src/cmd/para.rs",
+        '        CommandSpec::new("para.addSpaceBefore", "Add Space Before Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+        "            let rp = cur(s);\n"
+        "            let has = rp.space_before > 0.0;\n"
+        "            fmt(s, &|p| {\n"
+        "                p.space_before = Some(if has { 0.0 } else { 12.0 });\n"
+        "                if rp.before_auto {\n"
+        "                    p.space_before_auto = Some(false);\n"
+        "                }\n"
+        "            })\n"
+        "        })\n"
+        '        .key("Mod+0"),\n'
+        '        CommandSpec::new("para.removeSpaceAfter", "Remove Space After Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+        "            let rp = cur(s);\n"
+        "            let has = rp.space_after > 0.0;\n"
+        "            fmt(s, &|p| {\n"
+        "                p.space_after = Some(if has { 0.0 } else { 8.0 });\n"
+        "                if rp.after_auto {\n"
+        "                    p.space_after_auto = Some(false);\n"
+        "                }\n"
+        "            })\n"
+        "        }),",
+        '        CommandSpec::new("para.addSpaceBefore", "Add Space Before Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+        "            toggle_space_before(s)\n"
+        "        })\n"
+        '        .key("Mod+0"),\n'
+        '        CommandSpec::new("para.removeSpaceAfter", "Remove Space After Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+        "            toggle_space_after(s)\n"
+        "        }),",
+    ):
+        fixed.append("crates/engine/src/cmd/para.rs (consistent multi-paragraph spacing toggles)")
+    if fix(
+        "crates/ui-egui/src/ribbon/home.rs",
+        "pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {",
+        "/// The Home \u203a Paragraph \u203a Line and Paragraph Spacing menu: marks the current multiple line\n"
+        "/// spacing and switches Add/Remove Space Before/After labels to match the selected paragraphs.\n"
+        "fn line_spacing_menu(ui: &mut Ui, app: &WordApp, rp: Option<&wordcraft_doc::resolve::ResolvedPara>) {\n"
+        "    let line_spacing = rp.map(|r| r.line_spacing);\n"
+        "    for v in [1.0_f64, 1.15, 1.5, 2.0, 2.5, 3.0] {\n"
+        "        let checked = matches!(line_spacing, Some(wordcraft_doc::props::LineSpacing::Multiple(m)) if (f64::from(m) - v).abs() < 0.01);\n"
+        '        MenuItem::command(CommandRef::with_params("para.lineSpacing", json!({"value": v})))\n'
+        '            .label(format!("{v}"))\n'
+        "            .check(checked)\n"
+        "            .show(ui);\n"
+        "    }\n"
+        "    Divider::horizontal().show(ui);\n"
+        "    let before_label = if wordcraft_engine::cmd::para::selection_has_space_before(&app.session) {\n"
+        '        "Remove Space Before Paragraph"\n'
+        "    } else {\n"
+        '        "Add Space Before Paragraph"\n'
+        "    };\n"
+        "    let after_label = if wordcraft_engine::cmd::para::selection_has_space_after(&app.session) {\n"
+        '        "Remove Space After Paragraph"\n'
+        "    } else {\n"
+        '        "Add Space After Paragraph"\n'
+        "    };\n"
+        "    for (label, id) in [\n"
+        '        (before_label, "para.addSpaceBefore"),\n'
+        '        (after_label, "para.removeSpaceAfter"),\n'
+        '        ("Line Spacing Options\u2026", "para.dialog"),\n'
+        "    ] {\n"
+        "        MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {",
+    ):
+        fixed.append("crates/ui-egui/src/ribbon/home.rs (line_spacing_menu helper)")
+    if fix(
+        "crates/ui-egui/src/ribbon/home.rs",
+        '                    menu_button(ui, face, tl!("Line and Paragraph Spacing").to_string(), Some("para.lineSpacing"), |ui, _| {\n'
+        "                        for v in [1.0, 1.15, 1.5, 2.0, 2.5, 3.0] {\n"
+        '                            MenuItem::command(CommandRef::with_params("para.lineSpacing", json!({"value": v}))).label(format!("{v}")).show(ui);\n'
+        "                        }\n"
+        "                        Divider::horizontal().show(ui);\n"
+        "                        for (label, id) in [\n"
+        '                            ("Add Space Before Paragraph", "para.addSpaceBefore"),\n'
+        '                            ("Remove Space After Paragraph", "para.removeSpaceAfter"),\n'
+        '                            ("Line Spacing Options\u2026", "para.dialog"),\n'
+        "                        ] {\n"
+        "                            MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);\n"
+        "                        }\n"
+        "                    });",
+        '                    menu_button(ui, face, tl!("Line and Paragraph Spacing").to_string(), Some("para.lineSpacing"), |ui, _| {\n'
+        "                        line_spacing_menu(ui, app, rp.as_ref());\n"
+        "                    });",
+    ):
+        fixed.append("crates/ui-egui/src/ribbon/home.rs (dynamic Add/Remove Space Before/After menu labels)")
+    if fix(
+        "crates/ui-egui/src/chrome.rs",
+        "            if let Some(p) = self.session.doc.para_at(&self.session.sel.focus) {\n"
+        "                p.props.align.hash(&mut h);\n"
+        "                p.props.bidi.hash(&mut h);\n"
+        "                p.props.numbering.is_some().hash(&mut h);\n"
+        "                if let Some(n) = &p.props.numbering {\n"
+        "                    (n.num, n.level).hash(&mut h);\n"
+        "                }\n"
+        "            }",
+        "            if let Some(p) = self.session.doc.para_at(&self.session.sel.focus) {\n"
+        "                p.props.align.hash(&mut h);\n"
+        "                p.props.bidi.hash(&mut h);\n"
+        "                p.props.numbering.is_some().hash(&mut h);\n"
+        "                if let Some(n) = &p.props.numbering {\n"
+        "                    (n.num, n.level).hash(&mut h);\n"
+        "                }\n"
+        "                p.props.space_before.map(f32::to_bits).hash(&mut h);\n"
+        "                p.props.space_after.map(f32::to_bits).hash(&mut h);\n"
+        "                p.props.space_before_auto.hash(&mut h);\n"
+        "                p.props.space_after_auto.hash(&mut h);\n"
+        "                p.props.line_spacing.map(line_spacing_bits).hash(&mut h);\n"
+        "            }",
+    ):
+        fixed.append("crates/ui-egui/src/chrome.rs (hash paragraph spacing in ribbon_slot_version)")
+    if fix(
+        "crates/ui-egui/src/chrome.rs",
+        "/// Hashes a cached `format::state` JSON value without allocating.\n"
+        "fn hash_json_value(",
+        "fn line_spacing_bits(ls: wordcraft_doc::props::LineSpacing) -> (u8, u32) {\n"
+        "    match ls {\n"
+        "        wordcraft_doc::props::LineSpacing::Multiple(v) => (0, v.to_bits()),\n"
+        "        wordcraft_doc::props::LineSpacing::AtLeast(v) => (1, v.to_bits()),\n"
+        "        wordcraft_doc::props::LineSpacing::Exactly(v) => (2, v.to_bits()),\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "/// Hashes a cached `format::state` JSON value without allocating.\n"
+        "fn hash_json_value(",
+    ):
+        fixed.append("crates/ui-egui/src/chrome.rs (line_spacing_bits helper)")
 
 elif app == "lightcraft":
     # Interactive slider / curve performance on Android:

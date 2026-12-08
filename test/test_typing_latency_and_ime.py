@@ -2,7 +2,11 @@
 """Regression tests for hardware-keyboard typing latency and IME composition fixes
 across GridCraft, WordCraft, DeckCraft, and PDFCraft."""
 
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -215,6 +219,124 @@ class TestTypingLatencyAndImeFixes(unittest.TestCase):
         fullscreen = (ROOT / "lib" / "fullscreen_toggle.sh").read_text(encoding="utf-8")
         self.assertIn('RowSpec::new("general.fullscreen", "", RowKind::CustomRows)', fullscreen)
         self.assertIn('elif app == "deckcraft":', fullscreen)
+
+    def test_wordcraft_dynamic_paragraph_spacing_menu_patch(self):
+        # Verify upstream_patches.py dynamically switches Add/Remove Space Before/After
+        # labels, marks the active line spacing, aligns engine multi-paragraph toggle
+        # logic, and invalidates ribbon_slot_version when paragraph spacing changes.
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            (src / "crates/engine/src/cmd/para").mkdir(parents=True)
+            (src / "crates/ui-egui/src/ribbon").mkdir(parents=True)
+
+            (src / "crates/engine/src/cmd/para/format.rs").write_text(
+                "pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {\n"
+                "    let story = s.sel.focus.story;\n"
+                "    for path in crate::cmd::selected_paths(s) {\n"
+                "        let para = s.doc.para_mut(story, &path)?;\n"
+                "        f(&mut para.props);\n"
+                "        para.touch();\n"
+                "    }\n"
+                "    sel_result(s)\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (src / "crates/engine/src/cmd/para.rs").write_text(
+                "use format::{align, asian_typography, cur, direction, line_spacing, ls, set_align, set_props, tog};\n"
+                "pub use format::{cur as selection_para, fmt, indent, outdent};\n"
+                '        CommandSpec::new("para.addSpaceBefore", "Add Space Before Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+                "            let rp = cur(s);\n"
+                "            let has = rp.space_before > 0.0;\n"
+                "            fmt(s, &|p| {\n"
+                "                p.space_before = Some(if has { 0.0 } else { 12.0 });\n"
+                "                if rp.before_auto {\n"
+                "                    p.space_before_auto = Some(false);\n"
+                "                }\n"
+                "            })\n"
+                "        })\n"
+                '        .key("Mod+0"),\n'
+                '        CommandSpec::new("para.removeSpaceAfter", "Remove Space After Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+                "            let rp = cur(s);\n"
+                "            let has = rp.space_after > 0.0;\n"
+                "            fmt(s, &|p| {\n"
+                "                p.space_after = Some(if has { 0.0 } else { 8.0 });\n"
+                "                if rp.after_auto {\n"
+                "                    p.space_after_auto = Some(false);\n"
+                "                }\n"
+                "            })\n"
+                "        }),\n",
+                encoding="utf-8",
+            )
+            (src / "crates/ui-egui/src/ribbon/home.rs").write_text(
+                "pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {\n"
+                '                    menu_button(ui, face, tl!("Line and Paragraph Spacing").to_string(), Some("para.lineSpacing"), |ui, _| {\n'
+                "                        for v in [1.0, 1.15, 1.5, 2.0, 2.5, 3.0] {\n"
+                '                            MenuItem::command(CommandRef::with_params("para.lineSpacing", json!({"value": v}))).label(format!("{v}")).show(ui);\n'
+                "                        }\n"
+                "                        Divider::horizontal().show(ui);\n"
+                "                        for (label, id) in [\n"
+                '                            ("Add Space Before Paragraph", "para.addSpaceBefore"),\n'
+                '                            ("Remove Space After Paragraph", "para.removeSpaceAfter"),\n'
+                '                            ("Line Spacing Options\u2026", "para.dialog"),\n'
+                "                        ] {\n"
+                "                            MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);\n"
+                "                        }\n"
+                "                    });\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (src / "crates/ui-egui/src/chrome.rs").write_text(
+                "            if let Some(p) = self.session.doc.para_at(&self.session.sel.focus) {\n"
+                "                p.props.align.hash(&mut h);\n"
+                "                p.props.bidi.hash(&mut h);\n"
+                "                p.props.numbering.is_some().hash(&mut h);\n"
+                "                if let Some(n) = &p.props.numbering {\n"
+                "                    (n.num, n.level).hash(&mut h);\n"
+                "                }\n"
+                "            }\n"
+                "/// Hashes a cached `format::state` JSON value without allocating.\n"
+                "fn hash_json_value() {}\n",
+                encoding="utf-8",
+            )
+
+            env = dict(os.environ, PYTHONUTF8="1")
+            res = subprocess.run(
+                [sys.executable, str(ROOT / "lib" / "upstream_patches.py"), str(src), "wordcraft", "WordCraft"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertIn("dynamic Add/Remove Space Before/After menu labels", res.stdout)
+
+            home_rs = (src / "crates/ui-egui/src/ribbon/home.rs").read_text(encoding="utf-8")
+            self.assertIn('"Remove Space Before Paragraph"', home_rs)
+            self.assertIn('"Add Space After Paragraph"', home_rs)
+            self.assertIn(".check(checked)", home_rs)
+            self.assertIn("line_spacing_menu(ui, app, rp.as_ref());", home_rs)
+
+            para_rs = (src / "crates/engine/src/cmd/para.rs").read_text(encoding="utf-8")
+            self.assertIn("toggle_space_before(s)", para_rs)
+            self.assertIn("toggle_space_after(s)", para_rs)
+            self.assertIn("selection_has_space_before", para_rs)
+
+            format_rs = (src / "crates/engine/src/cmd/para/format.rs").read_text(encoding="utf-8")
+            self.assertIn("pub fn selection_has_space_before", format_rs)
+            self.assertIn("pub fn selection_has_space_after", format_rs)
+
+            chrome_rs = (src / "crates/ui-egui/src/chrome.rs").read_text(encoding="utf-8")
+            self.assertIn("p.props.space_before.map(f32::to_bits).hash(&mut h);", chrome_rs)
+            self.assertIn("fn line_spacing_bits(", chrome_rs)
+
+            # Second run must be a clean idempotent no-op.
+            res2 = subprocess.run(
+                [sys.executable, str(ROOT / "lib" / "upstream_patches.py"), str(src), "wordcraft", "WordCraft"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertEqual(res2.stdout.strip(), "")
 
 
 if __name__ == "__main__":
