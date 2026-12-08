@@ -668,7 +668,7 @@ pub(super) fn owns(_state: &mut State, _owner: &[u8]) -> Option<bool> {
                 )
                 new_keys = (
                     "            Some(_) => {\n"
-                    "                let keys = KeyUse::of(Input::Editor).with_chrome_key(true).with_keep(KeepKeys::Tab).with_moves().with_inactive(self.inactive_edits);"
+                    "                let keys = KeyUse::of(Input::Editor).with_chrome_key(true).with_keep(crate::runtime::focus::KeepKeys::Tab).with_moves().with_inactive(self.inactive_edits);"
                 )
                 if old_keys in text:
                     canvas_mod_rs.write_text(text.replace(old_keys, new_keys, 1))

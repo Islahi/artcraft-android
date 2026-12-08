@@ -337,7 +337,7 @@ class TestBuildPatches(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             patched = canvas_mod.read_text()
             self.assertIn(
-                "KeyUse::of(Input::Editor).with_chrome_key(true).with_keep(KeepKeys::Tab).with_moves().with_inactive(self.inactive_edits)",
+                "KeyUse::of(Input::Editor).with_chrome_key(true).with_keep(crate::runtime::focus::KeepKeys::Tab).with_moves().with_inactive(self.inactive_edits)",
                 patched,
             )
             # Idempotent on second run.
