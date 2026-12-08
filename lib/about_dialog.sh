@@ -487,17 +487,75 @@ elif app == "deckcraft":
 
 elif app == "pdfcraft":
     dialogs_rs = src / "crates" / "ui-egui" / "src" / "dialogs.rs"
+    about_rs = src / "crates" / "ui-egui" / "src" / "dialogs" / "about.rs"
     target = "match tab {\n        1 => crate::credits::contributors_ui(ui),\n        2 => crate::credits::models_ui(ui),\n        _ => {"
     replacement = f"""match tab {{
         1 => crate::credits::contributors_ui(ui),
         2 => crate::credits::models_ui(ui),
         _ => {{
             {code_block}"""
-    patched = patch_file(dialogs_rs, target, replacement)
+    if dialogs_rs.is_file() and target in dialogs_rs.read_text(encoding="utf-8"):
+        patched = patch_file(dialogs_rs, target, replacement)
 
-    fr_target = "fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {\n    password(app, ctx);"
-    fr_repl = 'fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {\n    if app.dialog.is_none() && is_first_run("pdfcraft") {\n        app.dialog = Some(Dialog::About);\n    }\n    password(app, ctx);'
-    inject_first_run(dialogs_rs, fr_target, fr_repl)
+        fr_target = "fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {\n    password(app, ctx);"
+        fr_repl = 'fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {\n    if app.dialog.is_none() && is_first_run("pdfcraft") {\n        app.dialog = Some(Dialog::About);\n    }\n    password(app, ctx);'
+        inject_first_run(dialogs_rs, fr_target, fr_repl)
+    elif about_rs.is_file():
+        # PdfCraft v0.23+ renders About through craft::ui::patterns::form_dialogs::HostedAbout
+        # populated from dialogs/about.rs (`info()`) and opened via `dialogs/host.rs`.
+        a_content = about_rs.read_text(encoding="utf-8")
+        a_changed = False
+        if MARKER not in a_content:
+            old_blurb = (
+                '        "PdfCraft",\n'
+                '        tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."),'
+            )
+            new_blurb = (
+                '        "PdfCraft",\n'
+                f'        format!(\n'
+                f'            "You are using an unofficial android port of {title}\\n\\n'
+                f'{DISCLAIMER_P1}\\n\\n'
+                f'{DISCLAIMER_P2}\\n\\n{{}}",\n'
+                f'            tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."),\n'
+                f'        ),'
+            )
+            if old_blurb in a_content:
+                a_content = a_content.replace(old_blurb, new_blurb, 1)
+                a_changed = True
+            old_links = (
+                "    info.links(pdfcraft_engine::links::LINKS.iter().enumerate().map(|(i, l)| {\n"
+                '        let label = if i == 0 { tl!("Join our Discord") } else { tl!(l.label) };\n'
+                "        AboutLink::new(label.to_string(), l.url).icon(IconId::new(l.icon))\n"
+                "    }))"
+            )
+            new_links = (
+                "    info.links(\n"
+                f'        std::iter::once(AboutLink::new("{DISCLAIMER_LINK_TEXT}".to_string(), "{DISCLAIMER_URL}"))\n'
+                "            .chain(pdfcraft_engine::links::LINKS.iter().enumerate().map(|(i, l)| {\n"
+                '                let label = if i == 0 { tl!("Join our Discord") } else { tl!(l.label) };\n'
+                "                AboutLink::new(label.to_string(), l.url).icon(IconId::new(l.icon))\n"
+                "            })),\n"
+                "    )"
+            )
+            if old_links in a_content:
+                a_content = a_content.replace(old_links, new_links, 1)
+                a_changed = True
+            if a_changed:
+                about_rs.write_text(a_content, encoding="utf-8")
+                print(f"  Applied unofficial disclaimer to {title} in {about_rs.relative_to(src)}")
+                patched = True
+
+        host_rs = src / "crates" / "ui-egui" / "src" / "dialogs" / "host.rs"
+        fr_target = "pub(crate) fn run(app: &mut PdfCraftApp, ui: &mut egui::Ui) {\n    let ctx = ui.ctx().clone();\n    app.dialogs.run(ui);"
+        fr_repl = (
+            "pub(crate) fn run(app: &mut PdfCraftApp, ui: &mut egui::Ui) {\n"
+            "    let ctx = ui.ctx().clone();\n"
+            '    if app.dialogs.open_dialogs().is_empty() && is_first_run("pdfcraft") {\n'
+            "        app.open_about(craft::ui::patterns::form_dialogs::AboutTab::default());\n"
+            "    }\n"
+            "    app.dialogs.run(ui);"
+        )
+        inject_first_run(host_rs, fr_target, fr_repl)
 
 elif app == "solidcraft":
     help_rs = src / "crates" / "ui-egui" / "src" / "help.rs"

@@ -300,6 +300,55 @@ class TestBuildPatches(unittest.TestCase):
             self.assertEqual(result2.returncode, 0, result2.stderr)
             self.assertEqual(env_rs.read_text(), before)
 
+    def test_patch_craft_libs_keeps_tab_in_document_canvas_editor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo_home = Path(tmp) / "cargo"
+            canvas_mod = (
+                cargo_home
+                / "git"
+                / "checkouts"
+                / "craft-libs-abc123"
+                / "rev1"
+                / "crates"
+                / "ui-canvas"
+                / "src"
+                / "canvas"
+                / "mod.rs"
+            )
+            canvas_mod.parent.mkdir(parents=True)
+            canvas_mod.write_text(
+                "    fn keys(&self) -> KeyUse {\n"
+                "        let keys = match self.editor {\n"
+                "            Some(_) => {\n"
+                "                let keys = KeyUse::of(Input::Editor).with_chrome_key(true).with_moves().with_inactive(self.inactive_edits);\n"
+                "                if self.editor_command_keys { keys.with_command_keys() } else { keys }\n"
+                "            }\n"
+                "            None => Self::KEYS,\n"
+                "        };\n"
+                "        keys\n"
+                "    }\n"
+            )
+
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "lib" / "cargo_patches.py"), "patch-craft-libs", str(cargo_home)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            patched = canvas_mod.read_text()
+            self.assertIn(
+                "KeyUse::of(Input::Editor).with_chrome_key(true).with_keep(KeepKeys::Tab).with_moves().with_inactive(self.inactive_edits)",
+                patched,
+            )
+            # Idempotent on second run.
+            result2 = subprocess.run(
+                [sys.executable, str(ROOT / "lib" / "cargo_patches.py"), "patch-craft-libs", str(cargo_home)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result2.returncode, 0, result2.stderr)
+            self.assertEqual(canvas_mod.read_text(), patched)
+
 
     def test_ffmpeg_downloads_retry_transient_errors(self):
         text = (ROOT / "lib" / "ffmpeg_android.sh").read_text()

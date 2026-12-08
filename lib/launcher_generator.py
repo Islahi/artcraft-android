@@ -36,7 +36,7 @@ marker = android_dir / ".artcraft-android-builder-generated"
 # Bump this whenever the generated launcher template changes so stale wrappers (which live in the
 # source checkout and would otherwise be preserved forever) are regenerated automatically instead
 # of failing against a newer app API.
-GENERATOR_VERSION = "88"
+GENERATOR_VERSION = "89"
 
 # A complete adapter supplied by the user wins over auto-detection. This folder is maintained
 # inside the builder, while its contents are copied into this source checkout.
@@ -177,6 +177,18 @@ ui_pkg = pkg_name(ui_manifest)
 ui_root = (ui_src / "lib.rs").read_text(errors="replace")
 ui_text = "\n".join(p.read_text(errors="replace") for p in ui_src.rglob("*.rs"))
 wordcraft_v20 = app == "wordcraft" and bool(re.search(r"pub\s+fn\s+frame_input\b", ui_text))
+has_craft_framework = (
+    app in ("cadcraft", "deckcraft", "gridcraft")
+    and bool(re.search(r"\bpub\s+mod\s+framework\b", ui_root))
+    and bool(re.search(r"\bpub\s+fn\s+before_input\b", ui_text))
+)
+has_ime_pass_hooks = bool(re.search(r"\bpub\s+(?:use\s+[^;]*::|fn\s+)install_ime_pass_hooks\b", ui_text))
+has_close_path = bool(re.search(r"\bpub\s+fn\s+close_path\b", ui_text))
+has_deckcraft_recovery = (
+    app == "deckcraft"
+    and (src / "crates" / "engine" / "src" / "lib.rs").is_file()
+    and "pub recovery_dir:" in (src / "crates" / "engine" / "src" / "lib.rs").read_text(errors="replace")
+)
 candidates = set()
 for p in ui_src.rglob("*.rs"):
     if p.name.endswith(".rs"):
@@ -2323,10 +2335,17 @@ fn wordcraft_android_build(
         inner.replace_startup_document(doc);
     }
     inner.tell_about_font_downloads();
-    if let Some(dir) = wordcraft_control_key::settings_dir() {
+    // Local recovery acquires an OS flock on `owner.lock` (`File::try_lock`), which fails with an
+    // I/O error on Android's FUSE/sdcardfs emulated external storage (`/storage/emulated/0/...`).
+    // Keep the recovery store on internal ext4/f2fs app storage so file locking succeeds cleanly.
+    let recovery_dir = android_app
+        .internal_data_path()
+        .map(|d| d.join("recovery"))
+        .or_else(|| wordcraft_control_key::settings_dir().map(|d| d.join("recovery")));
+    if let Some(dir) = recovery_dir {
         let ctx_rec = cc.egui_ctx.clone();
         if let Err(e) = inner.session.enable_recovery(
-            dir.join("recovery"),
+            dir,
             Arc::new(move || ctx_rec.request_repaint()),
         ) {
             log::warn!("local recovery unavailable: {e}");
@@ -2916,6 +2935,13 @@ fn install_persist_env(app: &AndroidApp) {
         std::env::set_var("XDG_CONFIG_HOME", &config);
         std::env::set_var("XDG_CACHE_HOME", &cache);
         std::env::set_var("XDG_DATA_HOME", &base);
+        // Keep XDG_STATE_HOME on internal ext4/f2fs storage so craft-platform's RecoveryStore
+        // (used by PdfCraft and other craft-libs apps) can flock its `instance-*.lock` files
+        // without hitting FUSE/sdcardfs I/O errors.
+        if let Some(state_dir) = app.internal_data_path().map(|p| p.join("state")) {
+            let _ = std::fs::create_dir_all(&state_dir);
+            std::env::set_var("XDG_STATE_HOME", &state_dir);
+        }
         std::env::set_var("TMPDIR", &tmp);
         let internal = app.internal_data_path().map(|p| p.join("models")).unwrap_or_else(|| base.join("models"));
         let external = base.join("models");
@@ -3688,7 +3714,7 @@ icon = "@mipmap/ic_launcher"
         inner_ui = "self.inner.ui(ui, frame);"
         inner_hook = "self.inner.raw_input_hook(ctx, raw);"
     else:
-        if app == "cadcraft":
+        if app == "cadcraft" or (has_craft_framework and has_close_path):
             inner_logic = "let _ = frame;\n        self.inner.logic(ctx);\n        self.inner.close_path(ctx);"
         elif wordcraft_v20:
             inner_logic = (
@@ -3707,6 +3733,8 @@ icon = "@mipmap/ic_launcher"
             )
         elif app == "cadcraft":
             inner_ui = "cadcraft_ui_egui::framework::before_ui(ui.ctx(), frame);\n        self.inner.ui(ui);"
+        elif has_craft_framework:
+            inner_ui = f"{ui_ident}::framework::before_ui(ui.ctx(), &*frame);\n        self.inner.ui(ui);"
         elif wordcraft_v20:
             inner_ui = "craft::ui::shell::embed::before_ui(ui.ctx(), frame);\n        self.inner.ui(ui);"
         else:
@@ -3717,7 +3745,7 @@ icon = "@mipmap/ic_launcher"
                 "        craft::ui::shell::embed::before_input(ctx, |out| self.inner.frame_input(out));"
             )
         elif has_raw_hook:
-            if app == "cadcraft":
+            if app == "cadcraft" or has_craft_framework:
                 inner_hook = "self.inner.raw_input_hook(ctx, raw);\n        self.inner.before_input(ctx);"
             elif re.search(r"pub\s+fn\s+raw_input_hook\s*\(\s*&mut\s+self\s*,\s*raw\s*:", ui_text):
                 inner_hook = "let _ = ctx;\n        self.inner.raw_input_hook(raw);"
@@ -4369,6 +4397,14 @@ fn install_cadcraft_io() {
             intent_init = ""
         saf_setup = saf.get("setup", "")
         post_construct = saf.get("post_construct", "")
+        if has_deckcraft_recovery and "recovery_dir" not in post_construct:
+            post_construct += (
+                "    // Keep DeckCraft's AutoRecover folder on internal ext4/f2fs storage so its\n"
+                "    // lock file (`File::try_lock`) never hits Android FUSE/sdcardfs I/O errors.\n"
+                "    if let Some(internal) = android_app.internal_data_path() {\n"
+                "        inner.session.recovery_dir = Some(internal.join(\"recovery\"));\n"
+                "    }\n"
+            )
         if "construct_expr" in saf:
             construct_expr = saf["construct_expr"]
             if app == "lightcraft" and ".with_fs()" not in construct_expr:
@@ -4783,6 +4819,19 @@ impl eframe::App for AndroidShell {{
         "cadcraft": (
             "            install_cadcraft_io();\n"
             "            cadcraft_ui_egui::framework::install_headless(&cc.egui_ctx);\n"
+        ),
+        "deckcraft": (
+            (
+                "            deckcraft_ui_egui::framework::install_headless(&cc.egui_ctx);\n"
+                + ("            deckcraft_ui_egui::install_ime_pass_hooks(&cc.egui_ctx);\n" if has_ime_pass_hooks else "")
+            )
+            if has_craft_framework
+            else ""
+        ),
+        "gridcraft": (
+            "            gridcraft_ui_egui::framework::install_headless(&cc.egui_ctx);\n"
+            if has_craft_framework
+            else ""
         ),
         # PdfCraft's craft-ui runtime must be installed before PdfCraftApp::new(&cc.egui_ctx) so
         # frame input/UI hooks run and UI panels/tools respond to input.

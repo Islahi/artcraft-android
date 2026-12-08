@@ -173,6 +173,49 @@ class TestTypingLatencyAndImeFixes(unittest.TestCase):
         build_yml = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
         self.assertIn('CARGO_PROFILE_RELEASE_LTO: "thin"', build_yml)
 
+    def test_officecraft_suite_fixes_and_egui_winit_variant_parity(self):
+        # egui-winit-0.36 and egui-winit-0.34 must match egui-winit: no 60 FPS idle spin,
+        # cached JNI handles, and reset_composing() on Android.
+        for variant in ("egui-winit-0.36", "egui-winit-0.34"):
+            lib_rs = (ROOT / "vendor" / variant / "src" / "lib.rs").read_text(encoding="utf-8")
+            self.assertNotIn(
+                "if self.allow_ime {\n                self.egui_ctx.request_repaint_after(std::time::Duration::from_millis(16));",
+                lib_rs,
+                variant,
+            )
+            ime_rs = (ROOT / "vendor" / variant / "src" / "ime.rs").read_text(encoding="utf-8")
+            self.assertIn("pub fn reset_composing()", ime_rs, variant)
+            safe_rs = (ROOT / "vendor" / variant / "src" / "safe_area.rs").read_text(encoding="utf-8")
+            self.assertIn("INSET_CACHE", safe_rs, variant)
+        lib_036 = (ROOT / "vendor" / "egui-winit-0.36" / "src" / "lib.rs").read_text(encoding="utf-8")
+        self.assertIn("crate::ime::android::reset_composing();", lib_036)
+        theme_036 = (ROOT / "vendor" / "egui-winit-0.36" / "src" / "system_theme.rs").read_text(encoding="utf-8")
+        self.assertIn("THEME_CACHE", theme_036)
+
+        # Launcher keeps recovery/lock stores on internal ext4/f2fs storage (never Android FUSE)
+        # and wires craft-ui runtime hooks for DeckCraft v0.20+ and GridCraft v0.20+.
+        gen = (ROOT / "lib" / "launcher_generator.py").read_text(encoding="utf-8")
+        self.assertIn('std::env::set_var("XDG_STATE_HOME", &state_dir);', gen)
+        self.assertIn(".internal_data_path()\n        .map(|d| d.join(\"recovery\"))", gen)
+        self.assertIn("has_craft_framework", gen)
+        self.assertIn("deckcraft_ui_egui::framework::install_headless(&cc.egui_ctx);", gen)
+        self.assertIn("deckcraft_ui_egui::install_ime_pass_hooks(&cc.egui_ctx);", gen)
+        self.assertIn("gridcraft_ui_egui::framework::install_headless(&cc.egui_ctx);", gen)
+        self.assertIn("inner.session.recovery_dir = Some(internal.join(", gen)
+
+        # DeckCraft Presenter View embedded click-through & contrast fixes + GridCraft Android font dirs.
+        patches = (ROOT / "lib" / "upstream_patches.py").read_text(encoding="utf-8")
+        self.assertIn("ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)", patches)
+        self.assertIn("crates/ui-egui/src/show/presenter.rs (high-contrast A-/A+ notes buttons)", patches)
+        self.assertIn('dirs.push(cfg.join("gridcraft/fonts"));', patches)
+
+        # PdfCraft v0.23+ HostedAbout disclaimer + WordCraft/DeckCraft v0.20 fullscreen toggle.
+        about = (ROOT / "lib" / "about_dialog.sh").read_text(encoding="utf-8")
+        self.assertIn("app.open_about(craft::ui::patterns::form_dialogs::AboutTab::default());", about)
+        fullscreen = (ROOT / "lib" / "fullscreen_toggle.sh").read_text(encoding="utf-8")
+        self.assertIn('RowSpec::new("general.fullscreen", "", RowKind::CustomRows)', fullscreen)
+        self.assertIn('elif app == "deckcraft":', fullscreen)
+
 
 if __name__ == "__main__":
     unittest.main()

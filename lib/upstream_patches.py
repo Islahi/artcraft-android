@@ -341,6 +341,33 @@ elif app == "gridcraft":
         '}',
     ):
         fixed.append("crates/ui-egui/src/backstage/options.rs (Interface size option)")
+    # Ensure GridCraft discovers Android system fonts, shared storage Fonts folder,
+    # and app-private fonts folders, matching DeckCraft and WordCraft.
+    if fix(
+        "crates/ui-egui/src/fonts.rs",
+        '        } else {\n'
+        '            dirs.extend(["/usr/share/fonts", "/usr/local/share/fonts", "/usr/share/fonts/TTF"].map(Into::into));\n'
+        '            if let Some(h) = &home {\n'
+        '                dirs.push(h.join(".fonts"));\n'
+        '                dirs.push(h.join(".local/share/fonts"));\n'
+        '            }\n'
+        '        }',
+        '        } else {\n'
+        '            dirs.extend(["/usr/share/fonts", "/usr/local/share/fonts", "/usr/share/fonts/TTF", "/system/fonts", "/product/fonts", "/storage/emulated/0/Fonts", "/sdcard/Fonts"].map(Into::into));\n'
+        '            if let Some(store) = std::env::var_os("CRAFT_FONT_STORE").map(PathBuf::from) {\n'
+        '                dirs.push(store);\n'
+        '            }\n'
+        '            if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {\n'
+        '                dirs.push(cfg.join("gridcraft/fonts"));\n'
+        '                dirs.push(cfg.join("fonts"));\n'
+        '            }\n'
+        '            if let Some(h) = &home {\n'
+        '                dirs.push(h.join(".fonts"));\n'
+        '                dirs.push(h.join(".local/share/fonts"));\n'
+        '            }\n'
+        '        }',
+    ):
+        fixed.append("crates/ui-egui/src/fonts.rs (Android system and user font directories)")
 
 elif app == "diagramcraft":
     # DiagramCraft's system_dict_dirs() only defines branches for linux, macos, and windows.
@@ -932,6 +959,61 @@ elif app == "deckcraft":
         '        }',
     ):
         fixed.append("crates/fonts/src/fontdb.rs (Android system and user font directories)")
+    # On single-viewport Android, `ctx.show_viewport_immediate("deckcraft_presenter", ...)` embeds
+    # Presenter View as an `egui::Window` (Order::Middle) inside the root viewport. `handle_clicks`
+    # runs before `presenter_window` and only skipped the bottom bar, so tapping `◀ Previous` first
+    # advanced the audience slide (+1) and then Presenter View went back (-1), leaving the slide
+    # unchanged (and `Next ▶` skipped 2 slides). Treat any pointer over a non-Background layer as a
+    # control hit so taps inside Presenter View never bleed through to the audience slide.
+    if fix(
+        "crates/ui-egui/src/show/zoom.rs",
+        "    pub(super) fn reading_bar_hit(&self, ctx: &egui::Context) -> bool {\n"
+        "        // Clicks on the on-screen controls must not also advance.\n"
+        "        ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| {\n"
+        "            let r = ctx.content_rect();\n"
+        "            (self.reading && p.y > r.max.y - 34.0) || (!self.reading && tool_bar_rect(r).expand(8.0).contains(p))\n"
+        "        })\n"
+        "    }",
+        "    pub(super) fn reading_bar_hit(&self, ctx: &egui::Context) -> bool {\n"
+        "        // Clicks on the on-screen controls or an embedded Presenter View window must not also advance.\n"
+        "        ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| {\n"
+        "            let r = ctx.content_rect();\n"
+        "            ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)\n"
+        "                || (self.reading && p.y > r.max.y - 34.0)\n"
+        "                || (!self.reading && tool_bar_rect(r).expand(8.0).contains(p))\n"
+        "        })\n"
+        "    }",
+    ):
+        fixed.append("crates/ui-egui/src/show/zoom.rs (ignore embedded Presenter View clicks on audience slide)")
+    if fix(
+        "crates/ui-egui/src/show/ui.rs",
+        "    if secondary && !show.ended && !show.grid && show.zoom.is_none() && !show.zoom_arm {\n"
+        "        out.actions.push(show.state.prev(doc));\n"
+        "    }",
+        "    if secondary && !show.ended && !show.grid && show.zoom.is_none() && !show.zoom_arm && !show.reading_bar_hit(ctx) {\n"
+        "        out.actions.push(show.state.prev(doc));\n"
+        "    }",
+    ):
+        fixed.append("crates/ui-egui/src/show/ui.rs (ignore secondary clicks over Presenter View/controls)")
+    # Presenter View has a dark background; its A- and A+ speaker-notes font-size buttons used
+    # default light-theme buttons (dark text on dark fill). Style them to match the other buttons.
+    if fix(
+        "crates/ui-egui/src/show/presenter.rs",
+        '                    if ui.button("A-").clicked() {\n'
+        "                        show.nudge_notes(-NOTES_STEP);\n"
+        "                    }\n"
+        '                    ui.label(egui::RichText::new(format!("{}", show.notes_px as i32)).size(13.0).color(Color32::from_gray(200)));\n'
+        '                    if ui.button("A+").clicked() {',
+        '                    let note_btn = |ui: &mut Ui, s: &str| {\n'
+        "                        ui.add(egui::Button::new(egui::RichText::new(s).size(13.0).color(Color32::WHITE)).fill(Color32::from_gray(60)))\n"
+        "                    };\n"
+        '                    if note_btn(ui, "A-").clicked() {\n'
+        "                        show.nudge_notes(-NOTES_STEP);\n"
+        "                    }\n"
+        '                    ui.label(egui::RichText::new(format!("{}", show.notes_px as i32)).size(13.0).color(Color32::from_gray(200)));\n'
+        '                    if note_btn(ui, "A+").clicked() {',
+    ):
+        fixed.append("crates/ui-egui/src/show/presenter.rs (high-contrast A-/A+ notes buttons)")
 
 elif app == "effectcraft":
     # Allow touch devices to apply effects and animation presets by tapping an already-selected row (#231).

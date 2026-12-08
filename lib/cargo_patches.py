@@ -638,6 +638,9 @@ pub(super) fn owns(_state: &mut State, _owner: &[u8]) -> Option<bool> {
                     "                );\n"
                     "                if let Some(cfg) = env.config_home() {\n"
                     '                    dirs.push(cfg.join("wordcraft/fonts"));\n'
+                    '                    dirs.push(cfg.join("deckcraft/fonts"));\n'
+                    '                    dirs.push(cfg.join("gridcraft/fonts"));\n'
+                    '                    dirs.push(cfg.join("pdfcraft/fonts"));\n'
                     '                    dirs.push(cfg.join("fonts"));\n'
                     "                }\n"
                     "            }"
@@ -648,6 +651,28 @@ pub(super) fn owns(_state: &mut State, _owner: &[u8]) -> Option<bool> {
                 if changed:
                     env_rs.write_text(text)
                     print(f"  -> patched craft-font-catalog Android font discovery in {env_rs}")
+            except Exception:
+                pass
+
+        # 6. Keep Tab and Shift+Tab inside document canvas editors (`Canvas::editor(...)`, e.g.
+        #    WordCraft v0.20+ PageView). Without `KeepKeys::Tab`, pressing Tab on a hardware
+        #    keyboard triggers focus traversal (jumping focus from the page to the ruler) instead
+        #    of delivering `EditorInput::Tab` / `EditorInput::BackTab` (`text.tab` / `text.backTab`).
+        for canvas_mod_rs in base.glob("craft-libs-*/**/ui-canvas/src/canvas/mod.rs"):
+            try:
+                canvas_mod_rs.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+                text = canvas_mod_rs.read_text()
+                old_keys = (
+                    "            Some(_) => {\n"
+                    "                let keys = KeyUse::of(Input::Editor).with_chrome_key(true).with_moves().with_inactive(self.inactive_edits);"
+                )
+                new_keys = (
+                    "            Some(_) => {\n"
+                    "                let keys = KeyUse::of(Input::Editor).with_chrome_key(true).with_keep(KeepKeys::Tab).with_moves().with_inactive(self.inactive_edits);"
+                )
+                if old_keys in text:
+                    canvas_mod_rs.write_text(text.replace(old_keys, new_keys, 1))
+                    print(f"  -> patched craft-ui-canvas document editor KeepKeys::Tab in {canvas_mod_rs}")
             except Exception:
                 pass
 
